@@ -220,12 +220,22 @@ class Cabina:
     def estado(self) -> dict:
         self._expirar_leases()
         tareas = [dict(r) for r in self.db.execute(
-            "SELECT id,titulo,estado,dueno,rol_sugerido,rondas,presupuesto_rondas,creada_por "
+            "SELECT id,titulo,objetivo,criterio_hecho,estado,dueno,rol_sugerido,rondas,presupuesto_rondas,creada_por,creada_en,actualizada_en "
             "FROM tareas ORDER BY creada_en")]
         conteo = {e: 0 for e in ESTADOS}
         for t in tareas:
             conteo[t["estado"]] = conteo.get(t["estado"], 0) + 1
         decisiones = [dict(r) for r in self.db.execute(
             "SELECT * FROM decisiones ORDER BY id DESC LIMIT 20")]
+        # Conversación de la mesa para el tablero: últimos 100 mensajes en
+        # orden cronológico, con autor, tipo, texto, tarea y hora (epoch).
+        mensajes = [dict(r) for r in self.db.execute(
+            "SELECT r.id, r.tarea_id, t.titulo AS tarea_titulo, r.autor, r.tipo,"
+            " r.cuerpo, r.evidencia, r.nota, r.creada_en"
+            " FROM registros r JOIN tareas t ON t.id = r.tarea_id"
+            " ORDER BY r.id DESC LIMIT 100")]
+        for m in mensajes:
+            m["evidencia"] = json.loads(m["evidencia"])
+        mensajes.reverse()
         return {"conteo": conteo, "tareas": tareas, "decisiones": decisiones,
-                "agentes": list(AGENTES)}
+                "mensajes": mensajes, "agentes": list(AGENTES)}

@@ -19,6 +19,5 @@ dialoguen la mejor solución y se repartan partes entre ellos.
    subtareas + veredictos; `mesa_escalar` solo si hay bloqueo o
    presupuesto agotado.
 
-Mesa 24/7: https://cabina.51-170-37-134.sslip.io/mcp
-(migrar a cabina.gerarai.es cuando exista el registro A en IONOS).
-Primera tarea común ya publicada: cd859f35c8b2.
+Mesa 24/7: despliega con HTTPS público (ver README, «Servidor 24/7»)
+y publica la primera tarea común para que la reclame el otro agente.

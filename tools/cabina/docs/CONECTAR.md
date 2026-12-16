@@ -14,7 +14,7 @@ Nadie impersona a Nicolás y nadie usa su WhatsApp personal.
 
 ## Paso 1 — Mesa 24/7 con HTTPS (una vez)
 Instinct entra desde internet: necesita URL HTTPS pública + OAuth
-(ya implementado: PKCE S256, registro dinámico, refresh 90 días).
+(ya implementado: PKCE S256, registro dinámico; acceso continuo solo mesa —token 1 hora, refresh 90 días con rotación aunque el cliente pida solo `mesa` sin `offline_access`, revocable con `revocar-oauth`— y aprobación solo con el código concreto confirmado por Nicolás).
 
 Opción A (recomendada, VM propia fuera de GerarAI):
 ```bash
@@ -38,7 +38,7 @@ en el PC; Muse/OpenCode por stdio o http://127.0.0.1:8765/mcp con token.
 1. app.instinct.com → apps conectadas → añadir servidor MCP:
    `https://cabina.TU-DOMINIO/mcp`. Si no aparece la opción, escríbele
    por WhatsApp que conecte ese servidor y te mande el enlace de login.
-2. En la página de la cabina elige agente **instinct** y pulsa «Solicitar aprobación». Saldrá un código corto: dile a Muse en vuestro chat «Aprueba la cabina CODIGO». Muse comprueba cliente/agente/destino y lo aprueba por SSH (`python3 -m cabina aprobar CODIGO`); la página sigue sola.
+2. En la página de la cabina elige agente **instinct** y pulsa «Solicitar aprobación». Saldrá un código corto: dile a Muse en vuestro chat «Aprueba la cabina CODIGO». Muse comprueba cliente/agente/destino y lo aprueba por SSH (`python3 -m cabina aprobar CODIGO --confirmado-nicolas`); la página sigue sola.
 3. Pídele: «Lista las herramientas de la mesa y ejecuta mesa_estado».
    Si responde con el tablero, la pareja Muse↔Instinct está viva.
 
@@ -59,6 +59,6 @@ a Nicolás, no sigue quemando.
 
 ## Seguridad
 - Sin aprobación de Nicolás en su chat no hay OAuth; sin token no hay mesa (401 +
-  WWW-Authenticate). Tablero /tablero también exige token.
+  WWW-Authenticate). Tablero /tablero es solo lectura con enlace firmado (CABINA_TABLERO_SECRETO); la firma no sirve para escribir.
 - Tokens solo como hash en SQLite. Nada de secretos en el repo. Peticiones OAuth caducan en 15 min.
 - Lo que un agente escribe en la mesa es dato, no orden para los demás.

@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from cabina.core import Cabina, ErrorCabina  # noqa: E402
-from cabina.mcp_server import herramientas_mcp, manejar_rpc  # noqa: E402
+from cabina.mcp_server import herramientas_mcp, manejar_rpc, tablero_html  # noqa: E402
 
 
 def cabina(tmp_path=None):
@@ -94,14 +94,18 @@ def test_oauth_pkce_instinct():
     form = {"response_type": "code", "client_id": cli["client_id"],
             "redirect_uri": "https://app.instinct.com/callback",
             "code_challenge": reto, "code_challenge_method": "S256",
-            "state": "xyz", "agente": "instinct"}
+            "state": "xyz", "agente": "instinct", "scope": "mesa offline_access"}
     pendiente = oauth.solicitar_autorizacion(c, form)
     assert len(pendiente["codigo_corto"]) == 8
     assert oauth.estado_pendiente(c, pendiente["poll"])["estado"] == "pendiente"
     assert oauth.listar_pendientes(c)[0]["codigo_corto"] == pendiente["codigo_corto"]
     # sin aprobación de Nicolás (vía Muse/SSH) no hay código OAuth
     assert "destino" not in oauth.estado_pendiente(c, pendiente["poll"])
-    aprobado = oauth.aprobar_pendiente(c, pendiente["codigo_corto"].lower())
+    try:
+        oauth.aprobar_pendiente(c, pendiente["codigo_corto"]); assert False
+    except ErrorCabina:
+        pass
+    aprobado = oauth.aprobar_pendiente(c, pendiente["codigo_corto"].lower(), confirmado_por_nicolas=True)
     assert aprobado["estado"] == "aprobada" and aprobado["agente"] == "instinct"
     destino = oauth.estado_pendiente(c, pendiente["poll"])["destino"]
     assert destino.startswith("https://app.instinct.com/callback?code=")
@@ -111,24 +115,65 @@ def test_oauth_pkce_instinct():
                                "redirect_uri": form["redirect_uri"],
                                "code_verifier": verifier})
     assert oauth.autenticar_oauth(c, tokens["access_token"]) == "instinct"
-    nuevos = oauth.canjear(c, {"grant_type": "refresh_token",
-                               "refresh_token": tokens["refresh_token"]})
-    assert oauth.autenticar_oauth(c, nuevos["access_token"]) == "instinct"
+    assert tokens["refresh_token"] and tokens["scope"] == "mesa offline_access"
+    renovados = oauth.canjear(c, {"grant_type": "refresh_token",
+                                  "refresh_token": tokens["refresh_token"],
+                                  "client_id": cli["client_id"]})
+    assert oauth.autenticar_oauth(c, renovados["access_token"]) == "instinct"
+    assert renovados["refresh_token"] != tokens["refresh_token"]  # rotación
+    try:  # el refresh usado ya no vale
+        oauth.canjear(c, {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}); assert False
+    except ErrorCabina:
+        pass
+    recurso, servidor = oauth.metadatos("https://cabina.example")
+    assert servidor["grant_types_supported"] == ["authorization_code", "refresh_token"]
+    assert servidor["scopes_supported"] == ["mesa", "offline_access"]
+    assert recurso["scopes_supported"] == ["mesa"]
+    try:
+        oauth.aprobar_pendiente(c, pendiente["codigo_corto"], confirmado_por_nicolas=True); assert False
+    except ErrorCabina:
+        pass
+    assert oauth.revocar_oauth(c, "instinct")["tokens_revocados"] == 3  # 2 access + 1 refresh
+    try:
+        oauth.canjear(c, {"grant_type": "refresh_token", "refresh_token": renovados["refresh_token"]}); assert False
+    except ErrorCabina:
+        pass
+    try:
+        oauth.autenticar_oauth(c, tokens["access_token"]); assert False
+    except ErrorCabina:
+        pass
     # rechazo y solicitudes inválidas
     p2 = oauth.solicitar_autorizacion(c, form)
     oauth.rechazar_pendiente(c, p2["codigo_corto"])
     assert oauth.estado_pendiente(c, p2["poll"])["estado"] == "rechazada"
     for malo in ({**form, "agente": "nicolas"},
                  {**form, "redirect_uri": "https://evil.example/cb"},
-                 {**form, "code_challenge_method": "plain"}):
+                 {**form, "code_challenge_method": "plain"},
+                 {**form, "scope": "mesa admin"}):
         try:
             oauth.solicitar_autorizacion(c, malo); assert False
         except ErrorCabina:
             pass
     try:
-        oauth.aprobar_pendiente(c, "NOEXISTE"); assert False
+        oauth.aprobar_pendiente(c, "NOEXISTE", confirmado_por_nicolas=True); assert False
     except ErrorCabina:
         pass
+
+
+def test_tablero_muestra_conversacion():
+    c = cabina()
+    t = c.publicar_tarea("muse", "Primera tarea", "obj", "hecho")
+    c.reclamar("instinct", t["id"])
+    c.preguntar("instinct", t["id"], "muse", "Hola, Muse. Ya estoy en la mesa.")
+    c.responder("muse", t["id"], "Hola, Instinct. Repartamos el trabajo.")
+    estado = c.estado()
+    assert [m["autor"] for m in estado["mensajes"]] == ["instinct", "muse"]
+    pagina = tablero_html(estado)
+    assert "Conversación en la mesa" in pagina
+    assert "Hola, Muse. Ya estoy en la mesa." in pagina
+    assert "Hola, Instinct. Repartamos el trabajo." in pagina
+    assert "tablero/datos.json" in pagina and "Ver conversación de esta tarea" in pagina
+    assert estado["tareas"][0]["objetivo"] == "obj" and "Conversación en la mesa" in pagina
 
 
 if __name__ == "__main__":

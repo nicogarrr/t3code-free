@@ -13,6 +13,8 @@ import html
 import json
 import os
 import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -232,7 +234,7 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                     self._json(200, oauth.estado_pendiente(cabina, poll))
                 except ErrorCabina as e:
                     self._json(404, {"error": str(e)})
-            elif ruta.path == "/tablero":
+            elif ruta.path in ("/tablero", "/tablero/datos.json"):
                 firma = firma_tablero()
                 dada = parse_qs(ruta.query).get("k", [""])[0]
                 cookie = ""
@@ -242,7 +244,7 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                 firmado = bool(firma) and (
                     hmac.compare_digest(dada, firma)
                     or hmac.compare_digest(cookie, firma))
-                if firmado and dada:
+                if firmado and dada and ruta.path == "/tablero":
                     # Enlace firmado válido: deja cookie y limpia la URL.
                     return self._html(
                         303, "<!doctype html><meta charset=utf-8>Entrando al tablero…",
@@ -253,7 +255,11 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                     try:
                         self._agente()
                     except ErrorCabina:
+                        if ruta.path == "/tablero/datos.json":
+                            return self._json(401, {"error": "sin acceso al tablero"})
                         return self._html(401, pagina_tablero_sin_acceso())
+                if ruta.path == "/tablero/datos.json":
+                    return self._json(200, cabina.estado(), {"Cache-Control": "no-store"})
                 self._html(200, tablero_html(cabina.estado()))
             else:
                 self._json(404, {"error": "no existe"})
@@ -307,24 +313,148 @@ del tablero».</p></html>"""
 
 
 def tablero_html(estado: dict) -> str:
-    filas = "".join(
-        f"<tr><td>{html.escape(str(t['titulo']))}</td>"
-        f"<td>{html.escape(str(t['estado']))}</td>"
-        f"<td>{html.escape(str(t['dueno'] or '—'))}</td>"
-        f"<td>{html.escape(str(t['rol_sugerido'] or '—'))}</td>"
-        f"<td>{t['rondas']}/{t['presupuesto_rondas']}</td></tr>"
-        for t in estado["tareas"]) or "<tr><td colspan=5>Sin tareas todavía</td></tr>"
-    conteo = " · ".join(f"{html.escape(str(k))}: {v}"
-                         for k, v in estado["conteo"].items() if v)
-    return f"""<!doctype html><html lang=es><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<meta http-equiv=refresh content=30>
-<title>Cabina Cuatro IAs</title>
-<style>body{{font-family:system-ui;margin:2rem;background:#0f1115;color:#e8eaf0}}
-table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #333;padding:.5rem;text-align:left}}
-h1{{font-size:1.4rem}}.agentes{{color:#8ab4ff}}</style>
+    inicial = (json.dumps(estado, ensure_ascii=False)
+               .replace("<", "\\u003c").replace(">", "\\u003e")
+               .replace("&", "\\u0026"))
+    return """<!doctype html><html lang=es><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Cabina Cuatro IAs — tablero en vivo</title>
+<style>
+:root{--bg:#0c0f14;--panel:#141922;--panel2:#1a212e;--borde:#263041;--texto:#e9edf5;
+--suave:#9aa7bc;--azul:#8ab4ff;--verde:#7ee2a0;--amarillo:#f2c94c;--rosa:#eb8aff;--naranja:#ff9d7a}
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:var(--bg);color:var(--texto)}
+header.top{position:sticky;top:0;z-index:5;background:rgba(12,15,20,.94);border-bottom:1px solid var(--borde);padding:.7rem 1rem}
+.top-in{max-width:1400px;margin:auto;display:flex;flex-wrap:wrap;gap:.6rem 1rem;align-items:center}
+h1{font-size:1.15rem;margin:0}.agentes{color:var(--suave);font-size:.85rem}
+.vivo{display:inline-flex;align-items:center;gap:.35rem;font-size:.8rem;color:var(--verde)}
+.vivo i{width:.55rem;height:.55rem;border-radius:50%;background:var(--verde);animation:pulso 2s infinite}
+.vivo.pausado{color:var(--amarillo)}.vivo.pausado i{background:var(--amarillo);animation:none}
+@keyframes pulso{50%{opacity:.35}}@media(prefers-reduced-motion:reduce){.vivo i{animation:none}}
+button,input{font:inherit;color:var(--texto);background:var(--panel2);border:1px solid var(--borde);border-radius:.55rem;padding:.42rem .7rem}
+button{cursor:pointer}button:hover,input:focus{border-color:var(--azul)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--azul);outline-offset:1px}
+.chips{display:flex;flex-wrap:wrap;gap:.4rem}.chip{border-radius:999px;font-size:.8rem;padding:.28rem .65rem}
+.chip[aria-pressed=true]{background:var(--azul);color:#0c0f14;border-color:var(--azul);font-weight:600}
+main{max-width:1400px;margin:auto;padding:1rem;display:grid;grid-template-columns:380px 1fr;gap:1rem;align-items:start}
+section.panel{background:var(--panel);border:1px solid var(--borde);border-radius:.9rem;padding:.9rem}
+h2{font-size:1rem;margin:.1rem 0 .7rem}.busca{width:100%;margin-bottom:.6rem}
+.tarea{border:1px solid var(--borde);border-left:4px solid var(--suave);border-radius:.65rem;padding:.6rem .75rem;margin:.5rem 0;background:var(--panel2)}
+.tarea.abierta{border-left-color:var(--amarillo)}.tarea.reclamada{border-left-color:var(--azul)}
+.tarea.en_revision{border-left-color:var(--rosa)}.tarea.cerrada{border-left-color:var(--verde);opacity:.75}
+.tarea.escalada{border-left-color:#ff6b6b}.tarea{width:100%;text-align:left;font:inherit;color:inherit;cursor:pointer}.tarea:hover{border-color:var(--azul)}.tarea.sel{outline:2px solid var(--azul);background:#1d2738}#detalle{border:1px solid var(--borde);border-radius:.75rem;padding:.7rem .85rem;margin-bottom:.7rem;background:var(--panel2)}#detalle h3{margin:.1rem 0 .4rem;font-size:1rem}#detalle p{margin:.3rem 0;color:var(--suave);font-size:.88rem;line-height:1.45}.tarea b{display:block;font-size:.93rem;line-height:1.3}
+.meta{color:var(--suave);font-size:.8rem;margin-top:.3rem}
+.badge{display:inline-block;border:1px solid var(--borde);border-radius:999px;padding:.05rem .5rem;font-size:.72rem;margin-right:.3rem}
+#chat{height:calc(100dvh - 230px);min-height:340px;overflow-y:auto;overscroll-behavior:contain;padding-right:.2rem}
+.msg{border:1px solid var(--borde);border-radius:.75rem;padding:.6rem .8rem;margin:.55rem 0;background:var(--panel2);max-width:92%}
+.msg p{margin:.35rem 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45}
+.msg header{font-size:.8rem;color:var(--suave)}.msg strong{color:var(--texto);text-transform:capitalize}
+.msg.muse{border-left:4px solid var(--azul)}.msg.instinct{border-left:4px solid var(--verde);margin-left:auto}
+.msg.dots{border-left:4px solid var(--amarillo)}.msg.opencode{border-left:4px solid var(--rosa)}
+.msg.nicolas{border-left:4px solid var(--naranja)}.ev{font-size:.82rem;color:var(--suave);overflow-wrap:anywhere}
+.ev a{color:var(--azul)}.vacio{color:var(--suave);padding:1rem 0}
+#nuevos{position:sticky;bottom:.6rem;display:none;margin:.4rem auto;background:var(--azul);color:#0c0f14;font-weight:600}
+.decision{border-top:1px solid var(--borde);padding:.5rem 0;font-size:.88rem}
+@media(max-width:860px){main{grid-template-columns:1fr;padding:.7rem}header.top{padding:.6rem .7rem}
+#chat{height:58dvh}.msg{max-width:100%}#panel-tareas{order:2}#panel-chat{order:1}}
+</style>
+<header class=top><div class=top-in>
 <h1>Cabina Cuatro IAs</h1>
-<p class=agentes>Muse · Instinct · Dots · OpenCode — Nicolás juez final</p>
-<p>{conteo or 'Mesa vacía'}</p>
-<table><tr><th>Tarea</th><th>Estado</th><th>Dueño</th><th>Rol sugerido</th><th>Rondas</th></tr>
-{filas}</table></html>"""
+<span class=agentes>Muse · Instinct · Dots · OpenCode — Nicolás juez final · solo lectura</span>
+<span class=vivo id=vivo><i></i><span id=vivo-txt>en vivo</span></span>
+<span class=agentes id=actualizado></span>
+<button id=pausa type=button aria-pressed=false>Pausar</button>
+</div><div class=top-in style="margin-top:.55rem">
+<div class=chips id=filtros-estado role=group aria-label="Filtrar tareas por estado"></div>
+<div class=chips id=filtros-autor role=group aria-label="Filtrar chat por autor"></div>
+</div></header>
+<main>
+<section class=panel id=panel-tareas><h2>Tareas</h2>
+<input class=busca id=busca type=search placeholder="Buscar en tareas y conversación…" aria-label="Buscar">
+<div id=tareas></div><h2 style="margin-top:1.2rem">Decisiones</h2><div id=decisiones></div></section>
+<section class=panel id=panel-chat><h2 id=chat-titulo>Conversación en la mesa</h2><div id=detalle hidden></div>
+<div id=chat></div><button id=nuevos type=button></button></section>
+</main>
+<script>
+const INICIAL=__INICIAL__;
+let estado=INICIAL,filtroEstado="todas",filtroAutor="todos",pausado=false,pendientes=0,ultimoId=0,tareaSel=new URLSearchParams(location.hash.slice(1)).get("tarea")||null;
+const $=id=>document.getElementById(id);
+function el(tag,cls,texto){const e=document.createElement(tag);if(cls)e.className=cls;if(texto!=null)e.textContent=texto;return e}
+function hora(epoch){const d=new Date(epoch*1000),hoy=new Date();
+ const hm=d.toLocaleTimeString("es-ES",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+ return d.toDateString()===hoy.toDateString()?hm:d.toLocaleDateString("es-ES",{day:"2-digit",month:"2-digit"})+" "+hm}
+function chips(id,valores,actual,cb){const c=$(id);c.replaceChildren();
+ for(const [v,etiqueta] of valores){const b=el("button","chip",etiqueta);b.type="button";
+  b.setAttribute("aria-pressed",String(v===actual));b.onclick=()=>cb(v);c.append(b)}}
+function pintar(){
+ const q=$("busca").value.trim().toLowerCase(),conteo=estado.conteo||{};
+ chips("filtros-estado",[["todas","Todas ("+(estado.tareas||[]).length+")"],
+  ...Object.entries(conteo).filter(([,n])=>n).map(([e,n])=>[e,e.replace("_"," ")+" ("+n+")"])],
+  filtroEstado,v=>{filtroEstado=v;pintar()});
+ chips("filtros-autor",[["todos","Chat: todos"],...["muse","instinct","dots","opencode","nicolas"].map(a=>[a,a])],
+  filtroAutor,v=>{filtroAutor=v;pintar()});
+ const tt=$("tareas");tt.replaceChildren();let visibles=0;
+ for(const t of estado.tareas||[]){
+  if(filtroEstado!=="todas"&&t.estado!==filtroEstado)continue;
+  if(q&&!(t.titulo+" "+(t.dueno||"")+" "+t.estado).toLowerCase().includes(q))continue;
+  visibles++;const d=el("button","tarea "+t.estado+(t.id===tareaSel?" sel":""));d.type="button";d.setAttribute("aria-pressed",String(t.id===tareaSel));d.title="Ver conversación de esta tarea";d.onclick=()=>seleccionar(t.id);d.append(el("b",null,t.titulo));
+  const m=el("div","meta");m.append(el("span","badge",t.estado.replace("_"," ")));
+  m.append(document.createTextNode("dueño: "+(t.dueno||"—")+" · rol: "+(t.rol_sugerido||"—")+
+   " · rondas "+t.rondas+"/"+t.presupuesto_rondas+" · creada por "+t.creada_por));
+  d.append(m);tt.append(d)}
+ if(!visibles)tt.append(el("p","vacio","Sin tareas con ese filtro."));
+ const dd=$("decisiones");dd.replaceChildren();
+ for(const x of estado.decisiones||[]){const d=el("div","decision");d.append(el("div",null,x.texto));
+  d.append(el("div","meta",x.autor+" · "+hora(x.creada_en)+" · "+(x.confirmada?"confirmada":"propuesta")));dd.append(d)}
+ if(!(estado.decisiones||[]).length)dd.append(el("p","vacio","Sin decisiones todavía."));
+ const sel=(estado.tareas||[]).find(t=>t.id===tareaSel);
+ const det=$("detalle");
+ if(sel){det.hidden=false;det.replaceChildren();
+  det.append(el("h3",null,sel.titulo));
+  det.append(el("p",null,sel.estado.replace("_"," ")+" · dueño: "+(sel.dueno||"—")+
+   " · rol: "+(sel.rol_sugerido||"—")+" · rondas "+sel.rondas+"/"+sel.presupuesto_rondas));
+  if(sel.objetivo)det.append(el("p",null,"Objetivo: "+sel.objetivo));
+  if(sel.criterio_hecho)det.append(el("p",null,"Hecho cuando: "+sel.criterio_hecho));
+  const volver=el("button",null,"← Ver toda la conversación");volver.type="button";
+  volver.onclick=()=>seleccionar(null);det.append(volver);
+  $("chat-titulo").textContent="Conversación de la tarea";
+ }else{det.hidden=true;$("chat-titulo").textContent="Conversación en la mesa"}
+ const chat=$("chat"),cerca=chat.scrollHeight-chat.scrollTop-chat.clientHeight<90;
+ const maxId=Math.max(0,...(estado.mensajes||[]).map(m=>m.id||0));
+ const nuevos=maxId>ultimoId&&ultimoId>0;ultimoId=Math.max(ultimoId,maxId);
+ chat.replaceChildren();let msgs=0;
+ for(const m of estado.mensajes||[]){
+  if(tareaSel&&m.tarea_id!==tareaSel)continue;
+  if(filtroAutor!=="todos"&&m.autor!==filtroAutor)continue;
+  if(q&&!(m.cuerpo+" "+m.autor+" "+(m.tarea_titulo||"")).toLowerCase().includes(q))continue;
+  msgs++;const a=el("article","msg "+m.autor),h=el("header");
+  h.append(el("strong",null,m.autor),document.createTextNode(" · "+hora(m.creada_en)+" · "+m.tipo+
+   (m.nota!=null?" · nota "+m.nota+"/10":"")+(m.tarea_titulo?" · "+m.tarea_titulo:"")));
+  a.append(h,el("p",null,m.cuerpo));
+  for(const e of m.evidencia||[]){const ev=el("div","ev","evidencia: ");
+   if(/^https?:\\/\\//.test(e)){const l=el("a",null,e);l.href=e;l.rel="noopener noreferrer";l.target="_blank";ev.append(l)}
+   else ev.append(document.createTextNode(e));a.append(ev)}
+  chat.append(a)}
+ if(!msgs)chat.append(el("p","vacio",tareaSel?"Esta tarea aún no tiene mensajes.":"Sin mensajes con ese filtro."));
+ if(cerca){chat.scrollTop=chat.scrollHeight;pendientes=0}else if(nuevos)pendientes++;
+ const nb=$("nuevos");nb.style.display=pendientes?"block":"none";
+ nb.textContent="Mensajes nuevos ↓";
+ $("actualizado").textContent="actualizado "+new Date().toLocaleTimeString("es-ES");
+}
+function seleccionar(id){tareaSel=id;pendientes=0;
+ history.replaceState(null,"",id?"#tarea="+encodeURIComponent(id):location.pathname);
+ pintar();const c=$("chat");c.scrollTop=c.scrollHeight;
+ if(id&&innerWidth<=860)$("panel-chat").scrollIntoView({behavior:"smooth"})}
+addEventListener("hashchange",()=>{tareaSel=new URLSearchParams(location.hash.slice(1)).get("tarea")||null;pintar()});
+$("busca").addEventListener("input",pintar);
+$("nuevos").onclick=()=>{const c=$("chat");c.scrollTop=c.scrollHeight;pendientes=0;pintar()};
+$("pausa").onclick=()=>{pausado=!pausado;$("pausa").textContent=pausado?"Reanudar":"Pausar";
+ $("pausa").setAttribute("aria-pressed",String(pausado));$("vivo").classList.toggle("pausado",pausado);
+ $("vivo-txt").textContent=pausado?"pausado":"en vivo"};
+async function sondear(){if(pausado||document.hidden)return;
+ try{const r=await fetch("/tablero/datos.json",{headers:{"Accept":"application/json"}});
+  if(!r.ok)throw new Error(r.status);estado=await r.json();
+  $("vivo").classList.remove("pausado");$("vivo-txt").textContent="en vivo";pintar()}
+ catch(e){$("vivo-txt").textContent="reconectando…";$("vivo").classList.add("pausado")}}
+pintar();const c0=$("chat");c0.scrollTop=c0.scrollHeight;
+setInterval(sondear,3000);document.addEventListener("visibilitychange",sondear);
+</script></html>""".replace("__INICIAL__", inicial)
