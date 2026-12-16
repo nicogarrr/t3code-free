@@ -239,3 +239,41 @@ class Cabina:
         mensajes.reverse()
         return {"conteo": conteo, "tareas": tareas, "decisiones": decisiones,
                 "mensajes": mensajes, "agentes": list(AGENTES)}
+
+    def export_kanvas(self) -> dict:
+        """Exporta la mesa al modelo de tablero de Kanvas (XMihura/Kanvas, MIT).
+
+        Solo lectura y sin copiar código: mapea estados de la cabina a los
+        cinco de Kanvas (proposed/todo/doing/review/done) para que el plan
+        pueda verse en un tablero tipo Kanvas o versionarse como JSON.
+        La fuente de verdad sigue siendo la mesa (OAuth, locks, veredicto).
+        """
+        mapa = {"abierta": "todo", "reclamada": "doing", "entregada": "review",
+                "en_revision": "review", "cerrada": "done", "escalada": "review"}
+        estado = self.estado()
+        # Conversación completa por tarea (estado() solo trae los últimos
+        # 100 mensajes para el tablero clásico; Kanvas enseña todo el hilo).
+        notas: dict[str, list[dict]] = {}
+        for r in self.db.execute(
+                "SELECT tarea_id, autor, tipo, cuerpo, evidencia, nota, creada_en"
+                " FROM registros ORDER BY id"):
+            notas.setdefault(r["tarea_id"], []).append({
+                "autor": r["autor"], "tipo": r["tipo"], "texto": r["cuerpo"],
+                "evidencia": json.loads(r["evidencia"]), "nota": r["nota"],
+                "creada_en": r["creada_en"]})
+        return {
+            "formato": "cabina-kanvas-v1",
+            "inspirado_en": "https://github.com/XMihura/Kanvas (MIT)",
+            "estados": ["proposed", "todo", "doing", "review", "done"],
+            "tareas": [{
+                "id": t["id"], "titulo": t["titulo"],
+                "descripcion": f"{t['objetivo']}\n\nHecho cuando: {t['criterio_hecho']}",
+                "estado": mapa.get(t["estado"], "todo"),
+                "estado_cabina": t["estado"],
+                "grupo": t["rol_sugerido"] or t["dueno"] or "mesa",
+                "dueno": t["dueno"], "creada_por": t["creada_por"],
+                "dependencias": [], "notas": notas.get(t["id"], []),
+                "creada_en": t["creada_en"], "actualizada_en": t["actualizada_en"],
+            } for t in estado["tareas"]],
+            "decisiones": estado["decisiones"],
+        }
