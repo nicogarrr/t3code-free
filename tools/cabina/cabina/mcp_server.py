@@ -7,6 +7,8 @@ vía cabecera Authorization: Bearer <token>. Sin token no hay mesa.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import html
 import json
 import os
@@ -135,14 +137,33 @@ def servir_stdio(ruta_db: str) -> None:
             sys.stdout.flush()
 
 
+def firma_tablero() -> str | None:
+    """Firma de solo lectura del tablero (enlace firmado para Nicolás).
+
+    Deriva de CABINA_TABLERO_SECRETO (solo en el servidor): el enlace lleva
+    la firma, nunca el secreto ni ningún token de agente, y no sirve para
+    escribir (POST /mcp sigue exigiendo token de agente u OAuth).
+    """
+    secreto = os.environ.get("CABINA_TABLERO_SECRETO", "")
+    if not secreto:
+        return None
+    return hmac.new(secreto.encode(), b"tablero-lectura-v1",
+                    hashlib.sha256).hexdigest()[:32]
+
+
 def servir_http(ruta_db: str, puerto: int = 8765) -> None:
     cabina = Cabina(ruta_db)
     oauth.crear_tablas(cabina)
     base_publica = os.environ.get("CABINA_BASE_URL", "").rstrip("/")
 
     class Manejador(BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
+        def log_message(self, fmt, *a):
+            # Solo método/ruta/estado: nunca query (lleva poll/códigos).
+            try:
+                print(f"{self.command} {urlparse(self.path).path} {a[1] if len(a) > 1 else ''}",
+                      flush=True)
+            except Exception:
+                pass
 
         def _base(self) -> str:
             return base_publica or f"http://{self.headers.get('Host', '127.0.0.1')}"
@@ -157,11 +178,16 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
             self.end_headers()
             self.wfile.write(cuerpo)
 
-        def _html(self, codigo: int, texto: str) -> None:
+        def _html(self, codigo: int, texto: str, extra: dict | None = None) -> None:
             cuerpo = texto.encode()
             self.send_response(codigo)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(cuerpo)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(cuerpo)
 
@@ -207,10 +233,27 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                 except ErrorCabina as e:
                     self._json(404, {"error": str(e)})
             elif ruta.path == "/tablero":
-                try:
-                    self._agente()
-                except ErrorCabina as e:
-                    return self._json(401, {"error": str(e)})
+                firma = firma_tablero()
+                dada = parse_qs(ruta.query).get("k", [""])[0]
+                cookie = ""
+                for parte in self.headers.get("Cookie", "").split(";"):
+                    if parte.strip().startswith("cabina_tablero="):
+                        cookie = parte.strip().split("=", 1)[1]
+                firmado = bool(firma) and (
+                    hmac.compare_digest(dada, firma)
+                    or hmac.compare_digest(cookie, firma))
+                if firmado and dada:
+                    # Enlace firmado válido: deja cookie y limpia la URL.
+                    return self._html(
+                        303, "<!doctype html><meta charset=utf-8>Entrando al tablero…",
+                        {"Location": "/tablero",
+                         "Set-Cookie": f"cabina_tablero={firma}; Path=/tablero; "
+                                       "HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"})
+                if not firmado:
+                    try:
+                        self._agente()
+                    except ErrorCabina:
+                        return self._html(401, pagina_tablero_sin_acceso())
                 self._html(200, tablero_html(cabina.estado()))
             else:
                 self._json(404, {"error": "no existe"})
@@ -252,13 +295,30 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
     ThreadingHTTPServer((host, puerto), Manejador).serve_forever()
 
 
+def pagina_tablero_sin_acceso() -> str:
+    return """<!doctype html><html lang=es><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Cabina — tablero</title>
+<style>body{font-family:system-ui;margin:2rem;background:#0f1115;color:#e8eaf0;max-width:34rem}</style>
+<h1>Tablero de la cabina</h1>
+<p>Este tablero se abre con el enlace firmado que te pasa Muse en vuestro
+chat (solo lectura, sin teclear ningún token). Pídele: «pásame el enlace
+del tablero».</p></html>"""
+
+
 def tablero_html(estado: dict) -> str:
     filas = "".join(
-        f"<tr><td>{html.escape(str(t['titulo']))}</td><td>{t['estado']}</td><td>{t['dueno'] or '—'}</td>"
-        f"<td>{t['rol_sugerido'] or '—'}</td><td>{t['rondas']}/{t['presupuesto_rondas']}</td></tr>"
+        f"<tr><td>{html.escape(str(t['titulo']))}</td>"
+        f"<td>{html.escape(str(t['estado']))}</td>"
+        f"<td>{html.escape(str(t['dueno'] or '—'))}</td>"
+        f"<td>{html.escape(str(t['rol_sugerido'] or '—'))}</td>"
+        f"<td>{t['rondas']}/{t['presupuesto_rondas']}</td></tr>"
         for t in estado["tareas"]) or "<tr><td colspan=5>Sin tareas todavía</td></tr>"
-    conteo = " · ".join(f"{k}: {v}" for k, v in estado["conteo"].items() if v)
+    conteo = " · ".join(f"{html.escape(str(k))}: {v}"
+                         for k, v in estado["conteo"].items() if v)
     return f"""<!doctype html><html lang=es><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<meta http-equiv=refresh content=30>
 <title>Cabina Cuatro IAs</title>
 <style>body{{font-family:system-ui;margin:2rem;background:#0f1115;color:#e8eaf0}}
 table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #333;padding:.5rem;text-align:left}}

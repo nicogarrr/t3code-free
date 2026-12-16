@@ -162,13 +162,15 @@ def pagina_pendiente(pendiente: dict) -> str:
 <div class=codigo>{corto}</div>
 <p>Agente: <strong>{html.escape(pendiente['agente'])}</strong> ·
 Cliente: {html.escape(str(pendiente.get('cliente') or ''))}</p>
-<p id=estado>Esta página seguirá sola en cuanto Muse lo apruebe. No la cierres.</p>
+<p id=estado>Esta página seguirá sola en cuanto Muse lo apruebe. No la cierres.
+Si Instinct escucha en tu PC, esta página tiene que estar abierta en ese mismo PC.</p>
+<p><a id=seguir href="#" style="display:none;font-size:1.2rem">Completar conexión</a></p>
 <script>
 async function mirar() {{
   try {{
     const r = await fetch('/authorize/estado?poll={poll}');
     const d = await r.json();
-    if (d.estado === 'aprobada' && d.destino) {{ location.href = d.destino; return; }}
+    if (d.estado === 'aprobada' && d.destino) {{ const a=document.getElementById('seguir'); a.href=d.destino; a.style.display='inline'; document.getElementById('estado').textContent='Aprobado. Completando conexión…'; location.href = d.destino; return; }}
     if (d.estado !== 'pendiente') {{
       document.getElementById('estado').textContent =
         'Petición ' + d.estado + '. Vuelve a intentarlo desde la IA.';
@@ -219,8 +221,16 @@ def aprobar_pendiente(cabina: Cabina, corto: str) -> dict:
     """Lo ejecuta Muse por SSH tras el sí de Nicolás en su chat."""
     fila = _pendiente_por_codigo(cabina, corto)
     if fila["estado"] == "aprobada":
-        return {"codigo_corto": fila["codigo_corto"], "agente": fila["agente"],
-                "estado": "aprobada", "ya_estaba": True}
+        # Reaprobar reemite código fresco: si la página seguía esperando o el
+        # código caducó sin canjear, la conversión a sesión se recupera.
+        cabina.db.execute(
+            "DELETE FROM oauth_codigos WHERE client_id=? AND agente=?",
+            (fila["client_id"], fila["agente"]))
+        cabina.db.execute(
+            "UPDATE oauth_pendientes SET estado='pendiente', expira=? WHERE codigo_corto=?",
+            (time.time() + PENDIENTE_S, fila["codigo_corto"]))
+        cabina.db.commit()
+        fila = _pendiente_por_codigo(cabina, corto)
     if fila["estado"] != "pendiente":
         raise ErrorCabina(f"petición {fila['estado']}, no se puede aprobar")
     codigo = secrets.token_urlsafe(32)
@@ -273,17 +283,18 @@ def canjear(cabina: Cabina, form: dict) -> dict:
             (_hash(form.get("code", "")),)).fetchone()
         if not fila or fila["expira"] < time.time():
             raise ErrorCabina("código caducado o inválido")
-        cabina.db.execute("DELETE FROM oauth_codigos WHERE codigo_hash=?",
-                          (fila["codigo_hash"],))
-        cabina.db.commit()
-        if form.get("client_id") != fila["client_id"] or \
-                form.get("redirect_uri") != fila["redirect_uri"]:
-            raise ErrorCabina("client_id/redirect_uri no coinciden con el código")
+        if form.get("client_id") and form["client_id"] != fila["client_id"]:
+            raise ErrorCabina("client_id no coincide con el código")
+        if form.get("redirect_uri") and form["redirect_uri"] != fila["redirect_uri"]:
+            raise ErrorCabina("redirect_uri no coincide con el código")
         reto = base64.urlsafe_b64encode(
             hashlib.sha256(form.get("code_verifier", "").encode()).digest()
         ).rstrip(b"=").decode()
         if not secrets.compare_digest(reto, fila["code_challenge"]):
             raise ErrorCabina("code_verifier no cuadra (PKCE)")
+        cabina.db.execute("DELETE FROM oauth_codigos WHERE codigo_hash=?",
+                          (fila["codigo_hash"],))
+        cabina.db.commit()
         return _emitir(cabina, fila["agente"], fila["client_id"])
     if tipo == "refresh_token":
         fila = cabina.db.execute(
