@@ -83,9 +83,9 @@ def test_mcp_rpc():
 
 
 def test_oauth_pkce_instinct():
-    import base64, hashlib, os
+    import base64, hashlib
     from cabina import oauth
-    os.environ["CABINA_CLAVE_SHA256"] = hashlib.sha256(b"clave-prueba").hexdigest()
+    assert oauth.oauth_activo() is True  # sin clave compartida
     c = cabina(); oauth.crear_tablas(c)
     cli = oauth.registrar_cliente(c, {"client_name": "Instinct",
                                        "redirect_uris": ["https://app.instinct.com/callback"]})
@@ -94,8 +94,16 @@ def test_oauth_pkce_instinct():
     form = {"response_type": "code", "client_id": cli["client_id"],
             "redirect_uri": "https://app.instinct.com/callback",
             "code_challenge": reto, "code_challenge_method": "S256",
-            "state": "xyz", "agente": "instinct", "clave": "clave-prueba"}
-    destino = oauth.autorizar(c, form)
+            "state": "xyz", "agente": "instinct"}
+    pendiente = oauth.solicitar_autorizacion(c, form)
+    assert len(pendiente["codigo_corto"]) == 8
+    assert oauth.estado_pendiente(c, pendiente["poll"])["estado"] == "pendiente"
+    assert oauth.listar_pendientes(c)[0]["codigo_corto"] == pendiente["codigo_corto"]
+    # sin aprobación de Nicolás (vía Muse/SSH) no hay código OAuth
+    assert "destino" not in oauth.estado_pendiente(c, pendiente["poll"])
+    aprobado = oauth.aprobar_pendiente(c, pendiente["codigo_corto"].lower())
+    assert aprobado["estado"] == "aprobada" and aprobado["agente"] == "instinct"
+    destino = oauth.estado_pendiente(c, pendiente["poll"])["destino"]
     assert destino.startswith("https://app.instinct.com/callback?code=")
     codigo = destino.split("code=")[1].split("&")[0]
     tokens = oauth.canjear(c, {"grant_type": "authorization_code", "code": codigo,
@@ -106,12 +114,22 @@ def test_oauth_pkce_instinct():
     nuevos = oauth.canjear(c, {"grant_type": "refresh_token",
                                "refresh_token": tokens["refresh_token"]})
     assert oauth.autenticar_oauth(c, nuevos["access_token"]) == "instinct"
-    for malo in ({**form, "clave": "mal"}, {**form, "agente": "nicolas"},
-                 {**form, "redirect_uri": "https://evil.example/cb"}):
+    # rechazo y solicitudes inválidas
+    p2 = oauth.solicitar_autorizacion(c, form)
+    oauth.rechazar_pendiente(c, p2["codigo_corto"])
+    assert oauth.estado_pendiente(c, p2["poll"])["estado"] == "rechazada"
+    for malo in ({**form, "agente": "nicolas"},
+                 {**form, "redirect_uri": "https://evil.example/cb"},
+                 {**form, "code_challenge_method": "plain"}):
         try:
-            oauth.autorizar(c, malo); assert False
+            oauth.solicitar_autorizacion(c, malo); assert False
         except ErrorCabina:
             pass
+    try:
+        oauth.aprobar_pendiente(c, "NOEXISTE"); assert False
+    except ErrorCabina:
+        pass
+
 
 if __name__ == "__main__":
     for nombre, fn in sorted(globals().items()):

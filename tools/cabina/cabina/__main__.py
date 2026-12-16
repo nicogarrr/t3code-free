@@ -5,7 +5,9 @@
   python3 -m cabina http [puerto]        servidor MCP HTTP + tablero web
   python3 -m cabina stdio                servidor MCP por stdio (CABINA_TOKEN=...)
   python3 -m cabina demo                 ronda completa simulada entre las 4 IAs
-  python3 -m cabina clave                hash de tu clave para CABINA_CLAVE_SHA256 (OAuth)
+  python3 -m cabina pendientes           peticiones OAuth esperando aprobación
+  python3 -m cabina aprobar CODIGO       aprueba una petición (tras el sí de Nicolás en el chat)
+  python3 -m cabina rechazar CODIGO      rechaza una petición OAuth
 Base de datos: $CABINA_DB o ./cabina.db junto al paquete.
 """
 from __future__ import annotations
@@ -15,7 +17,8 @@ import os
 import sys
 from pathlib import Path
 
-from .core import AGENTES, Cabina
+from . import oauth
+from .core import AGENTES, Cabina, ErrorCabina
 from .mcp_server import servir_http, servir_stdio
 
 RUTA_DB = os.environ.get("CABINA_DB", str(Path(__file__).resolve().parent.parent / "cabina.db"))
@@ -29,10 +32,19 @@ def main(argv: list[str] | None = None) -> int:
         print("Tokens (guárdalos en canal seguro, no en chat; se muestran una sola vez):")
         for agente in AGENTES:
             print(f"  {agente}: {cabina.registrar_agente(agente)}")
-    elif cmd == "clave":
-        import getpass, hashlib
-        clave = getpass.getpass("Clave de la cabina (no se guarda, solo su hash): ")
-        print("CABINA_CLAVE_SHA256=" + hashlib.sha256(clave.encode()).hexdigest())
+    elif cmd in ("pendientes", "aprobar", "rechazar"):
+        oauth.crear_tablas(cabina)
+        try:
+            if cmd == "pendientes":
+                print(json.dumps(oauth.listar_pendientes(cabina), ensure_ascii=False, indent=2))
+            elif len(argv) < 2:
+                print(f"uso: python3 -m cabina {cmd} CODIGO"); return 2
+            elif cmd == "aprobar":
+                print(json.dumps(oauth.aprobar_pendiente(cabina, argv[1]), ensure_ascii=False))
+            else:
+                print(json.dumps(oauth.rechazar_pendiente(cabina, argv[1]), ensure_ascii=False))
+        except ErrorCabina as e:
+            print(f"Error: {e}"); return 1
     elif cmd == "estado":
         print(json.dumps(cabina.estado(), ensure_ascii=False, indent=2))
     elif cmd == "http":

@@ -5,7 +5,7 @@ After=network.target
 WorkingDirectory=/opt/cabina/tools/cabina
 Environment=CABINA_DB=/opt/cabina/cabina.db
 Environment=CABINA_BASE_URL=https://cabina.TU-DOMINIO
-# Environment=CABINA_CLAVE_SHA256=<sha256 hex de tu clave; genera con: python3 -m cabina clave>
+# OAuth sin clave: aprobación por petición pendiente (python3 -m cabina aprobar CODIGO)
 ExecStart=/usr/bin/python3 -m cabina http 8765
 Restart=on-failure
 User=cabina

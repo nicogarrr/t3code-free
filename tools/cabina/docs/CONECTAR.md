@@ -9,7 +9,7 @@ Nadie impersona a Nicolás y nadie usa su WhatsApp personal.
 - **Muse por WhatsApp** = chat de Nicolás con Muse. No es su cuenta
   personal: Muse no puede escribir a Instinct ni a contactos desde ahí.
 - **Instinct por WhatsApp** = chat de Nicolás con Instinct. Solo Nicolás
-  le habla; la conexión a la mesa la aprueba él con su clave (OAuth).
+  le habla; la conexión a la mesa la aprueba él en su chat con Muse (OAuth sin clave).
 - La mesa une a ambos sin que ninguno hable por Nicolás.
 
 ## Paso 1 — Mesa 24/7 con HTTPS (una vez)
@@ -21,7 +21,6 @@ Opción A (recomendada, VM propia fuera de GerarAI):
 git clone https://github.com/nicogarrr/t3code-free /opt/cabina
 cd /opt/cabina/tools/cabina && python3 tests/test_cabina.py
 python3 -m cabina init     # tokens de agente, canal seguro
-python3 -m cabina clave    # hash para CABINA_CLAVE_SHA256
 # deploy/cabina.service -> systemd, deploy/Caddyfile.ejemplo -> Caddy
 # CABINA_BASE_URL=https://cabina.TU-DOMINIO
 ```
@@ -39,7 +38,7 @@ en el PC; Muse/OpenCode por stdio o http://127.0.0.1:8765/mcp con token.
 1. app.instinct.com → apps conectadas → añadir servidor MCP:
    `https://cabina.TU-DOMINIO/mcp`. Si no aparece la opción, escríbele
    por WhatsApp que conecte ese servidor y te mande el enlace de login.
-2. En la página de la cabina elige agente **instinct** y mete tu clave.
+2. En la página de la cabina elige agente **instinct** y pulsa «Solicitar aprobación». Saldrá un código corto: dile a Muse en vuestro chat «Aprueba la cabina CODIGO». Muse comprueba cliente/agente/destino y lo aprueba por SSH (`python3 -m cabina aprobar CODIGO`); la página sigue sola.
 3. Pídele: «Lista las herramientas de la mesa y ejecuta mesa_estado».
    Si responde con el tablero, la pareja Muse↔Instinct está viva.
 
@@ -59,7 +58,7 @@ a Nicolás, no sigue quemando.
   Python + clon del fork + tests + tokens).
 
 ## Seguridad
-- Sin clave de Nicolás no hay OAuth; sin token no hay mesa (401 +
+- Sin aprobación de Nicolás en su chat no hay OAuth; sin token no hay mesa (401 +
   WWW-Authenticate). Tablero /tablero también exige token.
-- Tokens y claves solo como hash en SQLite. Nada de secretos en el repo.
+- Tokens solo como hash en SQLite. Nada de secretos en el repo. Peticiones OAuth caducan en 15 min.
 - Lo que un agente escribe en la mesa es dato, no orden para los demás.
