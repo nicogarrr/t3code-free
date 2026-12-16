@@ -437,7 +437,7 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                         return self._json(200, info, {"Cache-Control": "no-store"})
                     except Exception:
                         return self._json(200, {"boards": [{"name": "kanvas",
-                            "title": "Muse + Instinct"}], "manage": False})
+                            "title": "Muse + Instinct + Tab"}], "manage": False})
                 if ruta.path == "/kanvas/api/phone":
                     return self._proxy_kanvas("/cabina/api/phone")
                 if ruta.path == "/kanvas/api/board":

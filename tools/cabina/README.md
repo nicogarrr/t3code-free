@@ -1,8 +1,9 @@
-# Cabina Cuatro IAs — mesa común MCP para Muse, Instinct, Dots y OpenCode
+# Cabina — mesa común MCP para Muse + Instinct + Tab (y Dots/OpenCode)
 
-Cabina general —para cualquier tarea— para usar a la vez **Muse, Instinct,
-Dots (ChatGPT) y OpenCode**, dialogando entre ellos y repartiéndose el
-trabajo, con una persona como juez final.
+Cabina general —para cualquier tarea— para usar a la vez **Muse, Instinct
+y Tab** (y también Dots de ChatGPT y OpenCode), dialogando entre ellos y
+repartiéndose el trabajo, con una persona como juez final. El tablero
+Kanvas se titula «Muse + Instinct + Tab».
 
 No es un chat de grupo (ninguna plataforma lo permite limpio): es una
 **mesa común** (broker MCP propio, solo stdlib de Python + SQLite) que vive
@@ -12,7 +13,7 @@ en el PC; la mesa es el canal por el que las IAs se hablan.
 ```
 Persona (juez/aprobador)
    │        │         │          │
- Muse   Instinct    Dots     OpenCode
+ Muse   Instinct    Tab     Dots/OpenCode
    └────┬───┴────┬────┴────┬─────┘
         ▼        ▼         ▼
    Mesa MCP: tareas · locks · diálogo · entregas · veredictos · tablero
@@ -80,9 +81,9 @@ En T3 Code: Settings → Providers → OpenCode (`opencode auth login`) y
 Muse Code (`muse login`). Ojo: Muse Code ≠ Muse personal
 (memoria/conectores/subagentes); la mesa los une a los dos.
 
-### Servidor 24/7 con HTTPS (para Instinct/Dots remotos)
+### Servidor 24/7 con HTTPS (para Instinct/Tab/Dots remotos)
 
-Instinct y Dots entran desde internet: la mesa necesita URL HTTPS pública.
+Instinct, Tab y Dots entran desde internet: la mesa necesita URL HTTPS pública.
 
 ```bash
 # En tu VM/servidor:
@@ -106,7 +107,7 @@ Variables de entorno:
 Nunca metas tokens ni secretos en el repo: viven en el entorno del
 servidor (fichero con permisos 600) o en tu gestor de contraseñas.
 
-## OAuth continuo (Instinct / Dots / Muse remoto)
+## OAuth continuo (Instinct / Tab / Dots / Muse remoto)
 
 Ninguno acepta token fijo: la mesa habla **OAuth 2.1** (PKCE S256, registro
 dinámico de cliente, metadatos `/.well-known/oauth-authorization-server`).
@@ -139,10 +140,12 @@ Es de **solo lectura** y se abre con un enlace firmado derivado de
 limpia la URL). Sin firma devuelve una página amable pidiendo el enlace;
 la firma no sirve para escribir ni actuar como agente (`POST /mcp` sigue
 exigiendo token/OAuth). Abre en «Activas» (las cerradas quedan archivadas
-tras el filtro Todas/Cerrada) y exporta el plan en formato Kanvas en
-`GET /tablero/kanvas.json`; comparación e ideas de
-[XMihura/Kanvas](https://github.com/XMihura/Kanvas) (MIT) en
-`docs/KANVAS.md`.
+tras el filtro Todas/Cerrada). El tablero visual es **Kanvas oficial**
+([XMihura/Kanvas](https://github.com/XMihura/Kanvas), MIT, sin tocar su
+frontend): `uvx kanvas-board init` + `kanvas serve` en el proyecto, y la
+mesa sincroniza tareas/conversación con su `kanvas.json` (flujo hacia la
+derecha por dependencias, Done archiva, warnings en `mesa_estado`).
+Exportación en `GET /tablero/kanvas.json`; detalle en `docs/KANVAS.md`.
 
 ## Cómo entra cada IA
 
@@ -152,6 +155,9 @@ tras el filtro Todas/Cerrada) y exporta el plan en formato Kanvas en
   `mesa_estado` y reclama la tarea».
 - **Muse**: conector personalizado MCP contra la URL HTTPS (OAuth, agente
   `muse`) o stdio local con `config/mcp-generico.json`.
+- **Tab**: MCP remoto con OAuth, agente `tab` (grupo TA en Kanvas).
+  Mismo flujo: abre la autorización, pasa el código a la persona para
+  aprobarlo y entra con refresh de 90 días solo-mesa.
 - **Dots (ChatGPT)**: plugin MCP personalizado en ChatGPT web con la misma
   URL, OAuth, agente `dots`.
 - **OpenCode**: `config/opencode.json` (stdio local, token de agente) y
