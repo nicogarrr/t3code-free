@@ -175,6 +175,24 @@ def test_tablero_muestra_conversacion():
     assert "tablero/datos.json" in pagina and "Ver conversación de esta tarea" in pagina
     assert estado["tareas"][0]["objetivo"] == "obj"
     assert "setInterval(sondear,2000)" in pagina  # autorrefresh sin recargar and "Conversación en la mesa" in pagina
+    assert 'filtroEstado="activas"' in pagina  # cerradas fuera de la lista principal
+    kanvas = c.export_kanvas()
+    assert kanvas["formato"] == "cabina-kanvas-v1"
+    assert kanvas["tareas"][0]["estado"] == "doing"  # reclamada -> doing
+    assert kanvas["tareas"][0]["notas"][0]["autor"] == "instinct"
+    assert [n["autor"] for n in kanvas["tareas"][0]["notas"]] == ["instinct", "muse"]
+
+
+def test_frontend_kanvas():
+    from cabina import kanvas_frontend
+    pagina = kanvas_frontend.HTML
+    assert "/tablero/kanvas.json" in pagina
+    assert "setInterval(sondear,2000)" in pagina  # autorrefresh
+    assert "Ver cerradas" in pagina  # cerradas archivadas fuera del tablero
+    assert 'estado==="done"&&!verCerradas' in pagina
+    assert "Ver conversación de esta tarea" in pagina  # tarjetas clicables
+    for estado in ("proposed", "todo", "doing", "review", "done"):
+        assert estado in pagina
 
 
 if __name__ == "__main__":

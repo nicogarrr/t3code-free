@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import oauth
+from . import kanvas_frontend, oauth
 from .core import Cabina, ErrorCabina
 
 HERRAMIENTAS = [
@@ -214,6 +214,8 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                 self._json(200, {"cabina": "cuatro-ias",
                                  "agentes": ["muse", "instinct", "dots", "opencode"],
                                  "mcp": "POST /mcp (Bearer de agente u OAuth)",
+                                 "kanvas": "/kanvas (frontend Kanvas, enlace firmado)",
+                                 "tablero": "/tablero (enlace firmado)",
                                  "oauth": oauth.oauth_activo()})
             elif ruta.path == "/.well-known/oauth-protected-resource":
                 self._json(200, recurso)
@@ -234,7 +236,7 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                     self._json(200, oauth.estado_pendiente(cabina, poll))
                 except ErrorCabina as e:
                     self._json(404, {"error": str(e)})
-            elif ruta.path in ("/tablero", "/tablero/datos.json"):
+            elif ruta.path in ("/tablero", "/kanvas", "/tablero/datos.json", "/tablero/kanvas.json"):
                 firma = firma_tablero()
                 dada = parse_qs(ruta.query).get("k", [""])[0]
                 cookie = ""
@@ -244,22 +246,29 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                 firmado = bool(firma) and (
                     hmac.compare_digest(dada, firma)
                     or hmac.compare_digest(cookie, firma))
-                if firmado and dada and ruta.path == "/tablero":
+                if firmado and dada and ruta.path in ("/tablero", "/kanvas"):
                     # Enlace firmado válido: deja cookie y limpia la URL.
+                    # Path=/ para que la cookie sirva en /kanvas y en
+                    # /tablero/kanvas.json (sondeo del frontend Kanvas).
                     return self._html(
                         303, "<!doctype html><meta charset=utf-8>Entrando al tablero…",
-                        {"Location": "/tablero",
-                         "Set-Cookie": f"cabina_tablero={firma}; Path=/tablero; "
+                        {"Location": ruta.path,
+                         "Set-Cookie": f"cabina_tablero={firma}; Path=/; "
                                        "HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"})
                 if not firmado:
                     try:
                         self._agente()
                     except ErrorCabina:
-                        if ruta.path == "/tablero/datos.json":
+                        if ruta.path in ("/tablero/datos.json", "/tablero/kanvas.json"):
                             return self._json(401, {"error": "sin acceso al tablero"})
                         return self._html(401, pagina_tablero_sin_acceso())
                 if ruta.path == "/tablero/datos.json":
                     return self._json(200, cabina.estado(), {"Cache-Control": "no-store"})
+                if ruta.path == "/tablero/kanvas.json":
+                    return self._json(200, cabina.export_kanvas(),
+                                      {"Cache-Control": "no-store"})
+                if ruta.path == "/kanvas":
+                    return self._html(200, kanvas_frontend.HTML)
                 self._html(200, tablero_html(cabina.estado()))
             else:
                 self._json(404, {"error": "no existe"})
@@ -376,7 +385,7 @@ h2{font-size:1rem;margin:.1rem 0 .7rem}.busca{width:100%;margin-bottom:.6rem}
 </main>
 <script>
 const INICIAL=__INICIAL__;
-let estado=INICIAL,filtroEstado="todas",filtroAutor="todos",pausado=false,pendientes=0,ultimoId=0,tareaSel=new URLSearchParams(location.hash.slice(1)).get("tarea")||null;
+let estado=INICIAL,filtroEstado="activas",filtroAutor="todos",pausado=false,pendientes=0,ultimoId=0,tareaSel=new URLSearchParams(location.hash.slice(1)).get("tarea")||null;
 const $=id=>document.getElementById(id);
 function el(tag,cls,texto){const e=document.createElement(tag);if(cls)e.className=cls;if(texto!=null)e.textContent=texto;return e}
 function hora(epoch){const d=new Date(epoch*1000),hoy=new Date();
@@ -387,14 +396,16 @@ function chips(id,valores,actual,cb){const c=$(id);c.replaceChildren();
   b.setAttribute("aria-pressed",String(v===actual));b.onclick=()=>cb(v);c.append(b)}}
 function pintar(){
  const q=$("busca").value.trim().toLowerCase(),conteo=estado.conteo||{};
- chips("filtros-estado",[["todas","Todas ("+(estado.tareas||[]).length+")"],
+ const activas=(estado.tareas||[]).filter(t=>t.estado!=="cerrada").length;
+ chips("filtros-estado",[["activas","Activas ("+activas+")"],["todas","Todas ("+(estado.tareas||[]).length+")"],
   ...Object.entries(conteo).filter(([,n])=>n).map(([e,n])=>[e,e.replace("_"," ")+" ("+n+")"])],
   filtroEstado,v=>{filtroEstado=v;pintar()});
  chips("filtros-autor",[["todos","Chat: todos"],...["muse","instinct","dots","opencode","nicolas"].map(a=>[a,a])],
   filtroAutor,v=>{filtroAutor=v;pintar()});
  const tt=$("tareas");tt.replaceChildren();let visibles=0;
  for(const t of estado.tareas||[]){
-  if(filtroEstado!=="todas"&&t.estado!==filtroEstado)continue;
+  if(filtroEstado==="activas"&&t.estado==="cerrada"&&t.id!==tareaSel)continue;
+  if(filtroEstado!=="todas"&&filtroEstado!=="activas"&&t.estado!==filtroEstado)continue;
   if(q&&!(t.titulo+" "+(t.dueno||"")+" "+t.estado).toLowerCase().includes(q))continue;
   visibles++;const d=el("button","tarea "+t.estado+(t.id===tareaSel?" sel":""));d.type="button";d.setAttribute("aria-pressed",String(t.id===tareaSel));d.title="Ver conversación de esta tarea";d.onclick=()=>seleccionar(t.id);d.append(el("b",null,t.titulo));
   const m=el("div","meta");m.append(el("span","badge",t.estado.replace("_"," ")));
