@@ -7,11 +7,14 @@ vía cabecera Authorization: Bearer <token>. Sin token no hay mesa.
 """
 from __future__ import annotations
 
+import html
 import json
 import os
 import sys
+from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import oauth
 from .core import Cabina, ErrorCabina
 
 HERRAMIENTAS = [
@@ -58,6 +61,7 @@ def herramientas_mcp() -> list[dict]:
                 "properties": {k: {"type": v} for k, v in props.items()},
                 "required": REQUERIDOS[nombre],
             },
+            "annotations": {"readOnlyHint": nombre in ("mesa_estado", "mesa_tarea")},
         })
     return out
 
@@ -133,54 +137,111 @@ def servir_stdio(ruta_db: str) -> None:
 
 def servir_http(ruta_db: str, puerto: int = 8765) -> None:
     cabina = Cabina(ruta_db)
+    oauth.crear_tablas(cabina)
+    base_publica = os.environ.get("CABINA_BASE_URL", "").rstrip("/")
 
     class Manejador(BaseHTTPRequestHandler):
-        def log_message(self, *a):  # silencio
+        def log_message(self, *a):
             pass
 
-        def _json(self, codigo: int, obj) -> None:
+        def _base(self) -> str:
+            return base_publica or f"http://{self.headers.get('Host', '127.0.0.1')}"
+
+        def _json(self, codigo: int, obj, extra: dict | None = None) -> None:
             cuerpo = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(codigo)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(cuerpo)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(cuerpo)
 
+        def _html(self, codigo: int, texto: str) -> None:
+            cuerpo = texto.encode()
+            self.send_response(codigo)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(cuerpo)))
+            self.end_headers()
+            self.wfile.write(cuerpo)
+
+        def _form(self) -> dict:
+            largo = int(self.headers.get("Content-Length") or 0)
+            crudo = self.rfile.read(largo) if largo else b""
+            if "application/json" in self.headers.get("Content-Type", ""):
+                return json.loads(crudo or b"{}")
+            return {k: v[0] for k, v in parse_qs(crudo.decode()).items()}
+
+        def _agente(self) -> str:
+            token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or None
+            try:
+                return cabina.autenticar(token)
+            except ErrorCabina:
+                return oauth.autenticar_oauth(cabina, token)
+
         def do_GET(self):
-            if self.path in ("/", "/salud"):
-                self._json(200, {"cabina": "cuatro-ias", "agentes": ["muse", "instinct", "dots", "opencode"],
-                                 "mcp": "POST /mcp con Authorization: Bearer <token>"})
-            elif self.path == "/tablero":
-                cuerpo = tablero_html(cabina.estado()).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(cuerpo)))
-                self.end_headers()
-                self.wfile.write(cuerpo)
+            ruta = urlparse(self.path)
+            recurso, servidor = oauth.metadatos(self._base())
+            if ruta.path in ("/", "/salud"):
+                self._json(200, {"cabina": "cuatro-ias",
+                                 "agentes": ["muse", "instinct", "dots", "opencode"],
+                                 "mcp": "POST /mcp (Bearer de agente u OAuth)",
+                                 "oauth": oauth.clave_configurada()})
+            elif ruta.path == "/.well-known/oauth-protected-resource":
+                self._json(200, recurso)
+            elif ruta.path in ("/.well-known/oauth-authorization-server",
+                               "/.well-known/openid-configuration"):
+                self._json(200, servidor)
+            elif ruta.path == "/authorize":
+                params = {k: v[0] for k, v in parse_qs(ruta.query).items()}
+                self._html(200, oauth.pagina_autorizar(params))
+            elif ruta.path == "/tablero":
+                try:
+                    self._agente()
+                except ErrorCabina as e:
+                    return self._json(401, {"error": str(e)})
+                self._html(200, tablero_html(cabina.estado()))
             else:
                 self._json(404, {"error": "no existe"})
 
         def do_POST(self):
-            if self.path != "/mcp":
-                return self._json(404, {"error": "usa POST /mcp"})
-            auth = self.headers.get("Authorization", "")
-            token = auth.removeprefix("Bearer ").strip() or None
+            ruta = urlparse(self.path).path
             try:
-                agente = cabina.autenticar(token)
+                if ruta == "/register":
+                    return self._json(201, oauth.registrar_cliente(cabina, self._form()))
+                if ruta == "/authorize":
+                    destino = oauth.autorizar(cabina, self._form())
+                    self.send_response(302)
+                    self.send_header("Location", destino)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if ruta == "/token":
+                    return self._json(200, oauth.canjear(cabina, self._form()))
             except ErrorCabina as e:
-                return self._json(401, {"error": str(e)})
-            largo = int(self.headers.get("Content-Length") or 0)
-            msg = json.loads(self.rfile.read(largo) or b"{}")
+                return self._json(400, {"error": "invalid_request",
+                                        "error_description": str(e)})
+            if ruta != "/mcp":
+                return self._json(404, {"error": "usa POST /mcp"})
+            try:
+                agente = self._agente()
+            except ErrorCabina as e:
+                reto = (f'Bearer resource_metadata="{self._base()}'
+                        '/.well-known/oauth-protected-resource"')
+                return self._json(401, {"error": str(e)},
+                                  {"WWW-Authenticate": reto})
+            msg = self._form()
             respuesta = manejar_rpc(cabina, agente, msg)
             self._json(200, respuesta or {})
 
-    print(f"Cabina en http://127.0.0.1:{puerto}  tablero: /tablero  MCP: POST /mcp")
-    ThreadingHTTPServer(("127.0.0.1", puerto), Manejador).serve_forever()
+    host = os.environ.get("CABINA_HOST", "127.0.0.1")
+    print(f"Cabina en http://{host}:{puerto}  tablero: /tablero (con token)  MCP: POST /mcp")
+    ThreadingHTTPServer((host, puerto), Manejador).serve_forever()
 
 
 def tablero_html(estado: dict) -> str:
     filas = "".join(
-        f"<tr><td>{t['titulo']}</td><td>{t['estado']}</td><td>{t['dueno'] or '—'}</td>"
+        f"<tr><td>{html.escape(str(t['titulo']))}</td><td>{t['estado']}</td><td>{t['dueno'] or '—'}</td>"
         f"<td>{t['rol_sugerido'] or '—'}</td><td>{t['rondas']}/{t['presupuesto_rondas']}</td></tr>"
         for t in estado["tareas"]) or "<tr><td colspan=5>Sin tareas todavía</td></tr>"
     conteo = " · ".join(f"{k}: {v}" for k, v in estado["conteo"].items() if v)

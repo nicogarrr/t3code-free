@@ -50,3 +50,11 @@ python3 -m cabina estado         # tablero en terminal
    Dots/Instinct.
 3. Confirmar plugin MCP en ChatGPT/Dots y MCP en Instinct Workspace.
 4. Primera tarea real entre las cuatro y medir.
+
+## Cierre 2026-12-16: Muse + Instinct primero
+OAuth 2.1 en la mesa (PKCE+DCR, aprobación con clave de Nicolás) para que
+Instinct entre por MCP remoto; tablero con token; scripts Windows
+(`windows/instalar.ps1`, `arrancar-mesa.ps1`) y despliegue 24/7
+(`deploy/cabina.service` + Caddy). Guía: `docs/CONECTAR.md`.
+Prueba ida/vuelta Muse↔Instinct (cliente OAuth) cerrada con veredicto.
+Falta solo: mesa en HTTPS público + aprobación de Nicolás en Instinct.
