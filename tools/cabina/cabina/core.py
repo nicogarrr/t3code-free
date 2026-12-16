@@ -52,6 +52,12 @@ class Cabina:
             CREATE TABLE IF NOT EXISTS decisiones(
               id INTEGER PRIMARY KEY AUTOINCREMENT, autor TEXT NOT NULL,
               texto TEXT NOT NULL, confirmada INTEGER NOT NULL DEFAULT 0, creada_en REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS kanvas_flags(
+              tarea_id TEXT PRIMARY KEY, yolo INTEGER NOT NULL DEFAULT 0,
+              yolo_before INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS dependencias(
+              tarea_id TEXT NOT NULL, depende_de TEXT NOT NULL,
+              PRIMARY KEY(tarea_id, depende_de));
             CREATE TABLE IF NOT EXISTS agentes(
               nombre TEXT PRIMARY KEY, token_hash TEXT NOT NULL, creado_en REAL NOT NULL);
             """
@@ -84,7 +90,8 @@ class Cabina:
 
     # -- tareas ------------------------------------------------------------
     def publicar_tarea(self, autor: str, titulo: str, objetivo: str, criterio_hecho: str,
-                       rol_sugerido: str | None = None, presupuesto_rondas: int = 3) -> dict:
+                       rol_sugerido: str | None = None, presupuesto_rondas: int = 3,
+                       dependencias: list | None = None) -> dict:
         if rol_sugerido and rol_sugerido not in AGENTES:
             raise ErrorCabina(f"rol_sugerido desconocido: {rol_sugerido}")
         tid = uuid.uuid4().hex[:12]
@@ -95,6 +102,19 @@ class Cabina:
             (tid, titulo, objetivo, criterio_hecho, rol_sugerido, autor,
              max(1, int(presupuesto_rondas)), ahora, ahora),
         )
+        for dep in dependencias or []:
+            # Acepta ref cabina o id Kanvas CB-NN.
+            destino = dep
+            if isinstance(dep, str) and dep.startswith("CB-"):
+                orden = [r["id"] for r in self.db.execute(
+                    "SELECT id FROM tareas ORDER BY creada_en")]
+                try:
+                    destino = orden[int(dep[3:]) - 1]
+                except Exception:
+                    continue
+            if destino != tid:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO dependencias VALUES(?,?)", (tid, destino))
         self.db.commit()
         return self.tarea(tid)
 
@@ -277,3 +297,157 @@ class Cabina:
             } for t in estado["tareas"]],
             "decisiones": estado["decisiones"],
         }
+
+    # -- Kanvas original (XMihura/Kanvas, MIT): solo conexión ----------------
+    def tablero_kanvas(self) -> dict:
+        """Tablero en el formato nativo que espera kanvas.html sin tocarlo.
+
+        La mesa sigue siendo la fuente de verdad (Muse e Instinct escriben
+        por MCP); aquí solo se traduce a {kanvas,title,groups,tasks} con las
+        notas = conversación completa de cada tarea.
+        """
+        from datetime import datetime, timezone
+        mapa = {"abierta": "todo", "reclamada": "doing", "entregada": "review",
+                "en_revision": "review", "cerrada": "done", "escalada": "review"}
+        iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        notas: dict[str, list[dict]] = {}
+        for r in self.db.execute(
+                "SELECT tarea_id, autor, tipo, cuerpo, evidencia, nota, creada_en"
+                " FROM registros ORDER BY id"):
+            texto = r["cuerpo"]
+            ev = json.loads(r["evidencia"])
+            if r["nota"] is not None:
+                texto += f"\n\n**Veredicto: {r['nota']:g}/10**"
+            if ev:
+                texto += "\n\nEvidencia:\n" + "\n".join(f"- {e}" for e in ev)
+            notas.setdefault(r["tarea_id"], []).append(
+                {"at": iso(r["creada_en"]), "by": r["autor"], "text": texto,
+                 "_tipo": r["tipo"]})
+        todas = self.estado()["tareas"]
+        ids = {t["id"]: f"CB-{i:02d}" for i, t in enumerate(todas, 1)}
+        flags = {r["tarea_id"]: r for r in self.db.execute(
+            "SELECT * FROM kanvas_flags")}
+        deps: dict[str, list[str]] = {}
+        activas = {t["id"] for t in todas if t["estado"] != "cerrada"}
+        for r in self.db.execute("SELECT * FROM dependencias"):
+            if r["depende_de"] in activas:
+                deps.setdefault(r["tarea_id"], []).append(ids[r["depende_de"]])
+        tareas = []
+        for i, t in enumerate(todas, 1):
+            if t["estado"] == "cerrada":
+                continue  # Done en Kanvas = archivada fuera del tablero
+            grupo = {"muse": "MU", "instinct": "IN"}.get(
+                t["dueno"] or t["rol_sugerido"] or "", "CB")
+            desc = t["objetivo"]
+            if t["criterio_hecho"]:
+                desc += f"\n\n**Hecho cuando:** {t['criterio_hecho']}"
+            desc += (f"\n\n— Cabina: {t['estado']} · ref {t['id']}"
+                     + (f" · dueño {t['dueno']}" if t["dueno"] else "")
+                     + f" · creada por {t['creada_por']}"
+                     + f" · rondas {t['rondas']}/{t['presupuesto_rondas']}")
+            tareas.append({
+                # Kanvas exige PREFIX-NN; la ref cabina va en desc.
+                "id": f"CB-{i:02d}", "title": t["titulo"],
+                "state": mapa.get(t["estado"], "todo"), "group": grupo,
+                "desc": desc, "deps": deps.get(t["id"], []),
+                "at": iso(t["creada_en"]), "by": t["creada_por"],
+                "notes": [{k: v for k, v in n.items() if not k.startswith("_")}
+                          for n in notas.get(t["id"], [])],
+            })
+            f = flags.get(t["id"])
+            if f and f["yolo"]:
+                tareas[-1]["yolo"] = True
+            if f and f["yolo_before"]:
+                tareas[-1]["yolo_before"] = True
+        return {"kanvas": 1, "title": "Muse + Instinct",
+                "groups": [{"id": "MU", "name": "Muse"},
+                           {"id": "IN", "name": "Instinct"},
+                           {"id": "CB", "name": "Mesa"}],
+                "tasks": tareas}
+
+    def aplicar_tablero_kanvas(self, tablero: dict) -> dict:
+        """Escrituras humanas desde kanvas.html -> mesa (solo conexión).
+
+        Notas nuevas entran como respuesta de Nicolás, tareas nuevas se
+        publican en la mesa y cambios de estado se traducen; nada más se
+        toca. Devuelve el tablero fresco para que Kanvas lo acepte.
+        """
+        if not isinstance(tablero, dict) or not isinstance(tablero.get("tasks"), list):
+            raise ErrorCabina("tablero Kanvas no válido")
+        import re as _re2
+        actual = {}
+        for _t in self.tablero_kanvas()["tasks"]:
+            actual[_t["id"]] = _t
+            _m = _re2.search(r"ref ([0-9a-f]{12})", _t["desc"])
+            if _m:
+                actual[_m.group(1)] = _t
+        inverso = {"proposed": "abierta", "todo": "abierta", "doing": "reclamada",
+                   "review": "en_revision", "done": "cerrada"}
+        for t in tablero["tasks"]:
+            if not isinstance(t, dict) or not t.get("title"):
+                continue
+            tid = str(t.get("id") or "")
+            # Id Kanvas CB-NN -> ref cabina guardada en la descripción.
+            import re as _re
+            m = _re.search(r"ref ([0-9a-f]{12})", str(t.get("desc") or ""))
+            if m:
+                tid = m.group(1)
+            elif tid in actual:
+                pass
+            elif tid.startswith("CB-"):
+                orden = list(actual)
+                try:
+                    tid = orden[int(tid[3:]) - 1]
+                except Exception:
+                    pass
+            notas = [n for n in (t.get("notes") or []) if isinstance(n, dict)
+                     and str(n.get("text") or "").strip()]
+            if tid not in actual:
+                rol = {"MU": "muse", "IN": "instinct"}.get(t.get("group"))
+                nueva = self.publicar_tarea(
+                    "nicolas", str(t["title"])[:300],
+                    str(t.get("desc") or t["title"]), "Lo que pida Nicolás en Kanvas",
+                    rol)
+                tid = nueva["id"]
+                for n in notas:
+                    self._registrar(tid, "nicolas", "respuesta", str(n["text"]))
+                continue
+            conocidas = {(n["by"], n["text"]) for n in actual[tid]["notes"]}
+            for n in notas:
+                if (str(n.get("by") or "human"), str(n["text"])) not in conocidas \
+                        and str(n.get("by") or "human") in ("human", "nicolas"):
+                    self._registrar(tid, "nicolas", "respuesta", str(n["text"]))
+            estado = inverso.get(str(t.get("state") or ""))
+            fila = self.db.execute(
+                "SELECT estado FROM tareas WHERE id=?", (tid,)).fetchone()
+            if estado and fila and fila["estado"] != estado:
+                dueno = "nicolas" if estado == "reclamada" else None
+                self.db.execute(
+                    "UPDATE tareas SET estado=?, dueno=?, lease_hasta=NULL,"
+                    " actualizada_en=? WHERE id=?",
+                    (estado, dueno, _ahora(), tid))
+                self.db.commit()
+                self._registrar(tid, "nicolas", "respuesta",
+                                f"Nicolás movió la tarea a {t.get('state')} en Kanvas.")
+            self.db.execute(
+                "INSERT INTO kanvas_flags(tarea_id,yolo,yolo_before) VALUES(?,?,?)"
+                " ON CONFLICT(tarea_id) DO UPDATE SET yolo=excluded.yolo,"
+                " yolo_before=excluded.yolo_before",
+                (tid, 1 if t.get("yolo") else 0, 1 if t.get("yolo_before") else 0))
+            self.db.execute("DELETE FROM dependencias WHERE tarea_id=?", (tid,))
+            for d in t.get("deps") or []:
+                destino = actual.get(str(d))
+                if destino:
+                    import re as _re3
+                    mm = _re3.search(r"ref ([0-9a-f]{12})", destino["desc"])
+                    if mm and mm.group(1) != tid:
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO dependencias VALUES(?,?)",
+                            (tid, mm.group(1)))
+            self.db.commit()
+            if str(t["title"]) != actual[tid]["title"]:
+                self.db.execute("UPDATE tareas SET titulo=?, actualizada_en=?"
+                                " WHERE id=?", (str(t["title"])[:300], _ahora(), tid))
+                self.db.commit()
+        return self.tablero_kanvas()

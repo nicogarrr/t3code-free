@@ -2,6 +2,7 @@
 
   python3 -m cabina init                 crea tokens de los 5 agentes (una vez)
   python3 -m cabina estado               tablero en terminal
+  python3 -m cabina kanvas-export [ruta] exporta kanvas.json (defecto ./kanvas.json; - = stdout)
   python3 -m cabina http [puerto]        servidor MCP HTTP + tablero web
   python3 -m cabina stdio                servidor MCP por stdio (CABINA_TOKEN=...)
   python3 -m cabina demo                 ronda completa simulada entre las 4 IAs
@@ -52,6 +53,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {e}"); return 1
     elif cmd == "estado":
         print(json.dumps(cabina.estado(), ensure_ascii=False, indent=2))
+    elif cmd == "kanvas-export":
+        datos = json.dumps(cabina.export_kanvas(), ensure_ascii=False, indent=2)
+        ruta = argv[1] if len(argv) > 1 else "kanvas.json"
+        if ruta == "-":
+            print(datos)
+        else:
+            Path(ruta).write_text(datos + "\n", encoding="utf-8")
+            print(f"kanvas.json exportado a {ruta}")
     elif cmd == "http":
         servir_http(RUTA_DB, int(argv[1]) if len(argv) > 1 else 8765)
     elif cmd == "stdio":

@@ -128,7 +128,11 @@ Es de **solo lectura** y se abre con un enlace firmado derivado de
 `CABINA_TABLERO_SECRETO` (`/tablero?k=<firma>`; al abrirlo deja cookie y
 limpia la URL). Sin firma devuelve una página amable pidiendo el enlace;
 la firma no sirve para escribir ni actuar como agente (`POST /mcp` sigue
-exigiendo token/OAuth).
+exigiendo token/OAuth). Abre en «Activas» (las cerradas quedan archivadas
+tras el filtro Todas/Cerrada) y exporta el plan en formato Kanvas en
+`GET /tablero/kanvas.json`; comparación e ideas de
+[XMihura/Kanvas](https://github.com/XMihura/Kanvas) (MIT) en
+`docs/KANVAS.md`.
 
 ## Cómo entra cada IA
 
@@ -156,7 +160,7 @@ tools/cabina/
               (mcp_server.py), OAuth 2.1 (oauth.py), CLI (__main__.py)
   config/     OpenCode, MCP genérico, guía Instinct/Dots
   deploy/     systemd + Caddy de ejemplo
-  docs/       CONECTAR.md, FLUJO-MUSE-INSTINCT.md, T3-FORK.md
+  docs/       CONECTAR.md, FLUJO-MUSE-INSTINCT.md, T3-FORK.md, KANVAS.md
   tests/      test_cabina.py (stdlib, sin dependencias)
   windows/    instalar.ps1, arrancar-mesa.ps1
 ```

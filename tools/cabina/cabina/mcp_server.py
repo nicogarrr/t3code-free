@@ -13,19 +13,30 @@ import html
 import json
 import os
 import sys
+import threading
+import time
+import urllib.request
+import urllib.error
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import kanvas_frontend, oauth
+from . import oauth
+from pathlib import Path as _Path
+
+# Kanvas original tal cual (XMihura/Kanvas, MIT; licencia en KANVAS-LICENSE.txt).
+# No se toca su frontend: solo se le sirve api/board con datos de la mesa.
+KANVAS_HTML = (_Path(__file__).with_name('kanvas_original.html')
+               .read_text(encoding='utf-8'))
 from .core import Cabina, ErrorCabina
 
 HERRAMIENTAS = [
     ("mesa_estado", "Tablero: tareas por estado, dueños y decisiones recientes.", {}),
     ("mesa_publicar_tarea", "Publica una tarea para cualquier IA de la cabina.",
      {"titulo": "string", "objetivo": "string", "criterio_hecho": "string",
-      "rol_sugerido": "string", "presupuesto_rondas": "integer"}),
+      "rol_sugerido": "string", "presupuesto_rondas": "integer",
+      "dependencias": "array"}),
     ("mesa_reclamar", "Reclama una tarea abierta con bloqueo exclusivo (lock+lease).",
      {"tarea_id": "string"}),
     ("mesa_liberar", "Libera una tarea que tienes reclamada.", {"tarea_id": "string"}),
@@ -78,7 +89,8 @@ def ejecutar(cabina: Cabina, agente: str, nombre: str, args: dict):
         return cabina.tarea(a["tarea_id"])
     if nombre == "mesa_publicar_tarea":
         return cabina.publicar_tarea(agente, a["titulo"], a["objetivo"], a["criterio_hecho"],
-                                     a.get("rol_sugerido"), a.get("presupuesto_rondas", 3))
+                                     a.get("rol_sugerido"), a.get("presupuesto_rondas", 3),
+                                     a.get("dependencias"))
     if nombre == "mesa_reclamar":
         return cabina.reclamar(agente, a["tarea_id"])
     if nombre == "mesa_liberar":
@@ -156,6 +168,38 @@ def firma_tablero() -> str | None:
 def servir_http(ruta_db: str, puerto: int = 8765) -> None:
     cabina = Cabina(ruta_db)
     oauth.crear_tablas(cabina)
+    # Kanvas oficial: uvx kanvas-board init + kanvas serve en /opt/cabina.
+    # Solo conexión: sincronizar mesa <-> kanvas.json y proxiar tras firma.
+    kanvas_file = os.environ.get("KANVAS_FILE", "/opt/cabina/kanvas.json")
+    kanvas_upstream = os.environ.get("KANVAS_UPSTREAM", "http://127.0.0.1:8766")
+    _sync = {"texto": None}
+    _sync_cabina = Cabina(ruta_db)  # conexión propia: sqlite no se comparte entre hilos
+    _sync_lock = threading.Lock()
+    def sincronizar_kanvas():
+        with _sync_lock:
+            try:
+                if os.path.exists(kanvas_file):
+                    texto = open(kanvas_file, encoding="utf-8").read()
+                    if _sync["texto"] is not None and texto != _sync["texto"]:
+                        try:
+                            _sync_cabina.aplicar_tablero_kanvas(json.loads(texto))
+                        except Exception as e:
+                            print(f"kanvas sync import: {e}", flush=True)
+                nuevo = json.dumps(_sync_cabina.tablero_kanvas(),
+                                   ensure_ascii=False, indent=2) + "\n"
+                if nuevo != _sync["texto"]:
+                    tmp = kanvas_file + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(nuevo)
+                    os.replace(tmp, kanvas_file)
+                    _sync["texto"] = nuevo
+            except Exception as e:
+                print(f"kanvas sync: {e}", flush=True)
+    def _hilo_sync():
+        while True:
+            sincronizar_kanvas(); time.sleep(2)
+    if os.path.isdir(os.path.dirname(kanvas_file)):
+        threading.Thread(target=_hilo_sync, daemon=True).start()
     base_publica = os.environ.get("CABINA_BASE_URL", "").rstrip("/")
 
     class Manejador(BaseHTTPRequestHandler):
@@ -207,6 +251,55 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
             except ErrorCabina:
                 return oauth.autenticar_oauth(cabina, token)
 
+        def _acceso_tablero(self, ruta) -> bool:
+            firma = firma_tablero()
+            dada = parse_qs(ruta.query).get("k", [""])[0]
+            cookie = ""
+            for parte in self.headers.get("Cookie", "").split(";"):
+                if parte.strip().startswith("cabina_tablero="):
+                    cookie = parte.strip().split("=", 1)[1]
+            if firma and (hmac.compare_digest(dada, firma)
+                          or hmac.compare_digest(cookie, firma)):
+                return True
+            try:
+                self._agente(); return True
+            except ErrorCabina:
+                return False
+
+        def _tablero_kanvas(self, codigo=200):
+            cuerpo = json.dumps(cabina.tablero_kanvas(), ensure_ascii=False).encode()
+            etag = '"' + hashlib.sha256(cuerpo).hexdigest()[:32] + '"'
+            if self.headers.get("If-None-Match") == etag and codigo == 200:
+                self.send_response(304); self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-store"); self.end_headers(); return
+            self.send_response(codigo)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(cuerpo)))
+            self.send_header("ETag", etag); self.send_header("Cache-Control", "no-store")
+            self.end_headers(); self.wfile.write(cuerpo)
+
+        def _proxy_kanvas(self, destino, cuerpo=None):
+            sincronizar_kanvas()
+            req = urllib.request.Request(
+                kanvas_upstream + destino, data=cuerpo, method=self.command,
+                headers={k: v for k, v in self.headers.items()
+                         if k.lower() in ("content-type", "if-none-match", "if-match")})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    datos, codigo, cab = r.read(), r.status, r.headers
+            except urllib.error.HTTPError as e:
+                datos, codigo, cab = e.read(), e.code, e.headers
+            except Exception as e:
+                return self._json(502, {"error": f"kanvas serve no responde: {e}"})
+            if self.command in ("PUT", "POST", "DELETE"):
+                sincronizar_kanvas()
+            self.send_response(codigo)
+            for k in ("Content-Type", "ETag", "Cache-Control", "Location"):
+                if cab.get(k):
+                    self.send_header(k, cab[k])
+            self.send_header("Content-Length", str(len(datos)))
+            self.end_headers(); self.wfile.write(datos)
+
         def do_GET(self):
             ruta = urlparse(self.path)
             recurso, servidor = oauth.metadatos(self._base())
@@ -236,7 +329,9 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                     self._json(200, oauth.estado_pendiente(cabina, poll))
                 except ErrorCabina as e:
                     self._json(404, {"error": str(e)})
-            elif ruta.path in ("/tablero", "/kanvas", "/tablero/datos.json", "/tablero/kanvas.json"):
+            elif ruta.path in ("/tablero", "/kanvas", "/kanvas/", "/kanvas/api/board",
+                               "/kanvas/api/phone", "/api/boards",
+                               "/tablero/datos.json", "/tablero/kanvas.json"):
                 firma = firma_tablero()
                 dada = parse_qs(ruta.query).get("k", [""])[0]
                 cookie = ""
@@ -246,20 +341,20 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                 firmado = bool(firma) and (
                     hmac.compare_digest(dada, firma)
                     or hmac.compare_digest(cookie, firma))
-                if firmado and dada and ruta.path in ("/tablero", "/kanvas"):
+                if firmado and dada and ruta.path in ("/tablero", "/kanvas", "/kanvas/"):
                     # Enlace firmado válido: deja cookie y limpia la URL.
                     # Path=/ para que la cookie sirva en /kanvas y en
                     # /tablero/kanvas.json (sondeo del frontend Kanvas).
                     return self._html(
                         303, "<!doctype html><meta charset=utf-8>Entrando al tablero…",
-                        {"Location": ruta.path,
+                        {"Location": "/kanvas/" if ruta.path.startswith("/kanvas") else ruta.path,
                          "Set-Cookie": f"cabina_tablero={firma}; Path=/; "
                                        "HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"})
                 if not firmado:
                     try:
                         self._agente()
                     except ErrorCabina:
-                        if ruta.path in ("/tablero/datos.json", "/tablero/kanvas.json"):
+                        if ruta.path in ("/tablero/datos.json", "/tablero/kanvas.json", "/kanvas/api/board", "/kanvas/api/phone", "/api/boards"):
                             return self._json(401, {"error": "sin acceso al tablero"})
                         return self._html(401, pagina_tablero_sin_acceso())
                 if ruta.path == "/tablero/datos.json":
@@ -267,8 +362,30 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                 if ruta.path == "/tablero/kanvas.json":
                     return self._json(200, cabina.export_kanvas(),
                                       {"Cache-Control": "no-store"})
+                if ruta.path == "/api/boards":
+                    # Kanvas oficial nombra el tablero "cabina" (carpeta);
+                    # la ruta pública es /kanvas/, así que se renombra para
+                    # que no salte "this board was closed in Kanvas".
+                    try:
+                        with urllib.request.urlopen(
+                                kanvas_upstream + "/api/boards", timeout=5) as r:
+                            info = json.loads(r.read())
+                        for b in info.get("boards", []):
+                            b["name"] = "kanvas"; b.pop("path", None)
+                        info["manage"] = False
+                        return self._json(200, info, {"Cache-Control": "no-store"})
+                    except Exception:
+                        return self._json(200, {"boards": [{"name": "kanvas",
+                            "title": "Muse + Instinct"}], "manage": False})
+                if ruta.path == "/kanvas/api/phone":
+                    return self._proxy_kanvas("/cabina/api/phone")
+                if ruta.path == "/kanvas/api/board":
+                    return self._proxy_kanvas("/cabina/api/board")
                 if ruta.path == "/kanvas":
-                    return self._html(200, kanvas_frontend.HTML)
+                    return self._html(303, "<!doctype html><meta charset=utf-8>Kanvas…",
+                                      {"Location": "/kanvas/"})
+                if ruta.path == "/kanvas/":
+                    return self._proxy_kanvas("/cabina/")
                 self._html(200, tablero_html(cabina.estado()))
             else:
                 self._json(404, {"error": "no existe"})
@@ -278,6 +395,22 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def do_PUT(self):
+            ruta = urlparse(self.path)
+            if ruta.path != "/kanvas/api/board":
+                return self._json(404, {"error": "no existe"})
+            if not self._acceso_tablero(ruta):
+                return self._json(401, {"error": "sin acceso"})
+            largo = int(self.headers.get("Content-Length") or 0)
+            cuerpo = self.rfile.read(largo) if largo else b""
+            return self._proxy_kanvas("/cabina/api/board", cuerpo)
+
+        def do_DELETE(self):
+            ruta = urlparse(self.path)
+            if ruta.path == "/kanvas/api/phone":
+                return self._json(200, {"urls": [], "manage": False})
+            return self._json(404, {"error": "no existe"})
 
         def do_POST(self):
             ruta = urlparse(self.path).path
@@ -292,6 +425,10 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
             except ErrorCabina as e:
                 return self._json(400, {"error": "invalid_request",
                                         "error_description": str(e)})
+            if ruta == "/kanvas/api/phone":
+                return self._json(200, {"urls": [], "manage": False})
+            if ruta == "/kanvas/api/files":
+                return self._json(400, {"error": "imágenes no disponibles en la cabina"})
             if ruta != "/mcp":
                 return self._json(404, {"error": "usa POST /mcp"})
             try:

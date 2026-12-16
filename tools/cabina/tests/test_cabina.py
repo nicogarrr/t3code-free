@@ -184,16 +184,23 @@ def test_tablero_muestra_conversacion():
 
 
 def test_frontend_kanvas():
-    from cabina import kanvas_frontend
-    pagina = kanvas_frontend.HTML
-    assert "/tablero/kanvas.json" in pagina
-    assert "setInterval(sondear,2000)" in pagina  # autorrefresh
-    assert "Ver cerradas" in pagina  # cerradas archivadas fuera del tablero
-    assert 'estado==="done"&&!verCerradas' in pagina
-    assert "Ver conversación de esta tarea" in pagina  # tarjetas clicables
-    for estado in ("proposed", "todo", "doing", "review", "done"):
-        assert estado in pagina
-
+    # Kanvas original tal cual: su HTML sin tocar, solo conexión api/board.
+    from cabina.mcp_server import KANVAS_HTML
+    assert 'fetch("api/board"' in KANVAS_HTML
+    assert "POLL_MS = 1000" in KANVAS_HTML  # autorrefresh propio de Kanvas
+    assert "Open kanvas.json" in KANVAS_HTML
+    c = cabina()
+    t = c.publicar_tarea("nicolas", "T", "O", "C", "instinct")
+    c.reclamar("instinct", t["id"])
+    c.preguntar("instinct", t["id"], "muse", "hola")
+    b = c.tablero_kanvas()
+    assert b["kanvas"] == 1 and b["tasks"][0]["state"] == "doing"
+    assert b["tasks"][0]["id"] == "CB-01" and t["id"] in b["tasks"][0]["desc"]
+    assert b["tasks"][0]["notes"][0]["by"] == "instinct"
+    b["tasks"][0]["notes"].append({"at": "2026-12-16T13:00:00Z",
+                                   "by": "human", "text": "nota de Nicolás"})
+    b2 = c.aplicar_tablero_kanvas(b)
+    assert b2["tasks"][0]["notes"][-1]["by"] == "nicolas"
 
 if __name__ == "__main__":
     for nombre, fn in sorted(globals().items()):
