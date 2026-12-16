@@ -6,7 +6,8 @@
   python3 -m cabina stdio                servidor MCP por stdio (CABINA_TOKEN=...)
   python3 -m cabina demo                 ronda completa simulada entre las 4 IAs
   python3 -m cabina pendientes           peticiones OAuth esperando aprobación
-  python3 -m cabina aprobar CODIGO       aprueba una petición (tras el sí de Nicolás en el chat)
+  python3 -m cabina aprobar CODIGO --confirmado-nicolas  aprueba SOLO tras el sí explícito de Nicolás a ese código
+  python3 -m cabina revocar-oauth [agente]  invalida tokens/códigos OAuth
   python3 -m cabina rechazar CODIGO      rechaza una petición OAuth
 Base de datos: $CABINA_DB o ./cabina.db junto al paquete.
 """
@@ -32,15 +33,19 @@ def main(argv: list[str] | None = None) -> int:
         print("Tokens (guárdalos en canal seguro, no en chat; se muestran una sola vez):")
         for agente in AGENTES:
             print(f"  {agente}: {cabina.registrar_agente(agente)}")
-    elif cmd in ("pendientes", "aprobar", "rechazar"):
+    elif cmd in ("pendientes", "aprobar", "rechazar", "revocar-oauth"):
         oauth.crear_tablas(cabina)
         try:
             if cmd == "pendientes":
                 print(json.dumps(oauth.listar_pendientes(cabina), ensure_ascii=False, indent=2))
+            elif cmd == "revocar-oauth":
+                print(json.dumps(oauth.revocar_oauth(cabina, argv[1] if len(argv)>1 else None), ensure_ascii=False))
             elif len(argv) < 2:
                 print(f"uso: python3 -m cabina {cmd} CODIGO"); return 2
             elif cmd == "aprobar":
-                print(json.dumps(oauth.aprobar_pendiente(cabina, argv[1]), ensure_ascii=False))
+                if "--confirmado-nicolas" not in argv[2:]:
+                    print("Error: falta --confirmado-nicolas (sí explícito de Nicolás a este código)"); return 2
+                print(json.dumps(oauth.aprobar_pendiente(cabina, argv[1], confirmado_por_nicolas=True), ensure_ascii=False))
             else:
                 print(json.dumps(oauth.rechazar_pendiente(cabina, argv[1]), ensure_ascii=False))
         except ErrorCabina as e:

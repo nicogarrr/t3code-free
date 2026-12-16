@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 from .core import AGENTES, Cabina, ErrorCabina
 
 ACCESO_S = 3600
-REFRESCO_S = 90 * 86400
+REFRESCO_S = 90 * 24 * 3600  # continuo 90 días, revocable (orden de Nicolás)
 CODIGO_S = 600
 PENDIENTE_S = 900
 MAX_PENDIENTES = 20
@@ -47,6 +47,10 @@ def crear_tablas(cabina: Cabina) -> None:
         CREATE TABLE IF NOT EXISTS oauth_tokens(
           token_hash TEXT PRIMARY KEY, agente TEXT NOT NULL, tipo TEXT NOT NULL,
           client_id TEXT, expira REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS oauth_auditoria(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, evento TEXT NOT NULL,
+          codigo_corto TEXT, agente TEXT, client_id TEXT, detalle TEXT,
+          creado_en REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS oauth_pendientes(
           codigo_corto TEXT PRIMARY KEY, poll_hash TEXT NOT NULL UNIQUE,
           client_id TEXT NOT NULL, agente TEXT NOT NULL, redirect_uri TEXT NOT NULL,
@@ -54,6 +58,10 @@ def crear_tablas(cabina: Cabina) -> None:
           destino TEXT, creado_en REAL NOT NULL, expira REAL NOT NULL);
         """
     )
+    for tabla in ("oauth_codigos", "oauth_pendientes"):
+        cols = {f["name"] for f in cabina.db.execute(f"PRAGMA table_info({tabla})")}
+        if "alcance" not in cols:
+            cabina.db.execute(f"ALTER TABLE {tabla} ADD COLUMN alcance TEXT NOT NULL DEFAULT 'mesa'")
     cabina.db.commit()
 
 
@@ -88,6 +96,9 @@ def _validar_solicitud(cabina: Cabina, form: dict) -> dict:
         raise ErrorCabina("response_type debe ser code")
     if form.get("code_challenge_method") != "S256" or not form.get("code_challenge"):
         raise ErrorCabina("PKCE S256 obligatorio")
+    scopes = set((form.get("scope") or "mesa").split())
+    if "mesa" not in scopes or scopes - {"mesa", "offline_access"}:
+        raise ErrorCabina("solo se autoriza el alcance mesa (offline_access solo renueva ese acceso)")
     cliente = _cliente(cabina, form.get("client_id", ""))
     if form.get("redirect_uri") not in cliente["redirect_uris"]:
         raise ErrorCabina("redirect_uri no registrada para este cliente")
@@ -112,7 +123,7 @@ code{{word-break:break-all}}</style>
 <h1>Cabina Cuatro IAs</h1>
 <p><strong>{nombre}</strong> quiere conectarse a la mesa común y volver a
 <code>{destino}</code>. Sin clave: al solicitar, esta página te dará un código
-corto para aprobarlo en tu chat con Muse.</p>
+corto para aprobarlo en tu chat con Muse. Acceso continuo solo a la mesa: token de 1 hora renovable durante 90 días, revocable en cualquier momento.</p>
 <form method=post action=/authorize>{ocultos}
 <label>Agente de esta conexión</label><select name=agente>{opciones}</select>
 <p><button>Solicitar aprobación</button></p></form></html>"""
@@ -138,11 +149,15 @@ def solicitar_autorizacion(cabina: Cabina, form: dict) -> dict:
                 "SELECT 1 FROM oauth_pendientes WHERE codigo_corto=?", (corto,)).fetchone():
             break
     poll = secrets.token_urlsafe(32)
+    # Continuidad aprobada por Nicolás: la aprobación emite siempre refresh
+    # de 90 días solo para la mesa, aunque el cliente pida solo "mesa" sin
+    # offline_access (Instinct lo hace y su sesión caducaba a la hora).
+    alcance = "mesa offline_access"
     cabina.db.execute(
-        "INSERT INTO oauth_pendientes VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO oauth_pendientes(codigo_corto,poll_hash,client_id,agente,redirect_uri,code_challenge,state,estado,destino,creado_en,expira,alcance) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (corto, _hash(poll), cliente["client_id"], agente, form["redirect_uri"],
          form["code_challenge"], form.get("state"), "pendiente", None,
-         ahora, ahora + PENDIENTE_S))
+         ahora, ahora + PENDIENTE_S, alcance))
     cabina.db.commit()
     return {"codigo_corto": corto, "poll": poll, "agente": agente,
             "cliente": cliente.get("nombre"), "redirect_uri": form["redirect_uri"],
@@ -217,40 +232,42 @@ def _pendiente_por_codigo(cabina: Cabina, corto: str):
     return fila
 
 
-def aprobar_pendiente(cabina: Cabina, corto: str) -> dict:
-    """Lo ejecuta Muse por SSH tras el sí de Nicolás en su chat."""
+def aprobar_pendiente(cabina: Cabina, corto: str, *,
+                      confirmado_por_nicolas: bool = False) -> dict:
+    """Solo tras el sí explícito de Nicolás a ESTE código en su chat."""
+    if not confirmado_por_nicolas:
+        raise ErrorCabina("falta confirmación explícita de Nicolás para este código")
     fila = _pendiente_por_codigo(cabina, corto)
-    if fila["estado"] == "aprobada":
-        # Reaprobar reemite código fresco: si la página seguía esperando o el
-        # código caducó sin canjear, la conversión a sesión se recupera.
-        cabina.db.execute(
-            "DELETE FROM oauth_codigos WHERE client_id=? AND agente=?",
-            (fila["client_id"], fila["agente"]))
-        cabina.db.execute(
-            "UPDATE oauth_pendientes SET estado='pendiente', expira=? WHERE codigo_corto=?",
-            (time.time() + PENDIENTE_S, fila["codigo_corto"]))
-        cabina.db.commit()
-        fila = _pendiente_por_codigo(cabina, corto)
     if fila["estado"] != "pendiente":
-        raise ErrorCabina(f"petición {fila['estado']}, no se puede aprobar")
+        raise ErrorCabina(f"petición {fila['estado']}, no se puede aprobar ni reaprobar")
     codigo = secrets.token_urlsafe(32)
+    # Aunque la petición naciera antes de este arreglo con alcance "mesa",
+    # la aprobación confirmada por Nicolás es continua: refresh 90d solo mesa.
+    alcance = "mesa offline_access"
     cabina.db.execute(
-        "INSERT INTO oauth_codigos VALUES(?,?,?,?,?,?)",
+        "INSERT INTO oauth_codigos(codigo_hash,client_id,agente,redirect_uri,code_challenge,expira,alcance) VALUES(?,?,?,?,?,?,?)",
         (_hash(codigo), fila["client_id"], fila["agente"], fila["redirect_uri"],
-         fila["code_challenge"], time.time() + CODIGO_S))
+         fila["code_challenge"], time.time() + CODIGO_S, alcance))
     q = {"code": codigo}
     if fila["state"]:
         q["state"] = fila["state"]
     sep = "&" if "?" in fila["redirect_uri"] else "?"
     destino = fila["redirect_uri"] + sep + urlencode(q)
     cabina.db.execute(
-        "UPDATE oauth_pendientes SET estado='aprobada', destino=? WHERE codigo_corto=?",
+        "UPDATE oauth_pendientes SET estado='aprobada', destino=? WHERE codigo_corto=? AND estado='pendiente'",
         (destino, fila["codigo_corto"]))
+    cabina.db.execute(
+        "INSERT INTO oauth_auditoria(evento,codigo_corto,agente,client_id,detalle,creado_en) VALUES(?,?,?,?,?,?)",
+        ("aprobada_confirmada_nicolas", fila["codigo_corto"], fila["agente"],
+         fila["client_id"], f"alcance={alcance}; acceso=3600s; refresco=90d revocable", time.time()))
     cabina.db.commit()
     cliente = _cliente(cabina, fila["client_id"])
     return {"codigo_corto": fila["codigo_corto"], "agente": fila["agente"],
             "cliente": cliente.get("nombre"), "redirect_uri": fila["redirect_uri"],
-            "estado": "aprobada"}
+            "estado": "aprobada", "alcance": alcance, "acceso_s": ACCESO_S,
+            "refresco_s": REFRESCO_S,
+            "continuo_revocable": True,
+            "permiso_permanente": False}
 
 
 def rechazar_pendiente(cabina: Cabina, corto: str) -> dict:
@@ -263,16 +280,44 @@ def rechazar_pendiente(cabina: Cabina, corto: str) -> dict:
     return {"codigo_corto": fila["codigo_corto"], "estado": "rechazada"}
 
 
-def _emitir(cabina: Cabina, agente: str, client_id: str | None) -> dict:
-    acceso, refresco = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+def _emitir(cabina: Cabina, agente: str, client_id: str | None,
+            con_refresco: bool = False) -> dict:
+    acceso = secrets.token_urlsafe(32)
     ahora = time.time()
-    cabina.db.executemany(
+    cabina.db.execute(
         "INSERT INTO oauth_tokens VALUES(?,?,?,?,?)",
-        [(_hash(acceso), agente, "access", client_id, ahora + ACCESO_S),
-         (_hash(refresco), agente, "refresh", client_id, ahora + REFRESCO_S)])
+        (_hash(acceso), agente, "access", client_id, ahora + ACCESO_S))
+    out = {"access_token": acceso, "token_type": "Bearer", "expires_in": ACCESO_S,
+           "scope": "mesa offline_access" if con_refresco else "mesa"}
+    if con_refresco:
+        refresco = secrets.token_urlsafe(32)
+        cabina.db.execute(
+            "INSERT INTO oauth_tokens VALUES(?,?,?,?,?)",
+            (_hash(refresco), agente, "refresh", client_id, ahora + REFRESCO_S))
+        out["refresh_token"] = refresco
+    cabina.db.execute(
+        "INSERT INTO oauth_auditoria(evento,agente,client_id,detalle,creado_en) VALUES(?,?,?,?,?)",
+        ("token_emitido", agente, client_id,
+         f"alcance=mesa; acceso=3600s; refresco={'90d revocable' if con_refresco else 'no'}", ahora))
     cabina.db.commit()
-    return {"access_token": acceso, "token_type": "Bearer", "expires_in": ACCESO_S,
-            "refresh_token": refresco, "scope": "mesa offline_access"}
+    return out
+
+
+def revocar_oauth(cabina: Cabina, agente: str | None = None) -> dict:
+    """Invalida tokens y códigos OAuth (de un agente o todos)."""
+    if agente:
+        t = cabina.db.execute("DELETE FROM oauth_tokens WHERE agente=?", (agente,)).rowcount
+        c = cabina.db.execute("DELETE FROM oauth_codigos WHERE agente=?", (agente,)).rowcount
+        cabina.db.execute("UPDATE oauth_pendientes SET estado='revocada', destino=NULL WHERE agente=? AND estado IN ('pendiente','aprobada')", (agente,))
+    else:
+        t = cabina.db.execute("DELETE FROM oauth_tokens").rowcount
+        c = cabina.db.execute("DELETE FROM oauth_codigos").rowcount
+        cabina.db.execute("UPDATE oauth_pendientes SET estado='revocada', destino=NULL WHERE estado IN ('pendiente','aprobada')")
+    cabina.db.execute(
+        "INSERT INTO oauth_auditoria(evento,agente,detalle,creado_en) VALUES(?,?,?,?)",
+        ("revocado", agente, f"tokens={t}; codigos={c}", time.time()))
+    cabina.db.commit()
+    return {"tokens_revocados": t, "codigos_revocados": c, "agente": agente}
 
 
 def canjear(cabina: Cabina, form: dict) -> dict:
@@ -295,17 +340,19 @@ def canjear(cabina: Cabina, form: dict) -> dict:
         cabina.db.execute("DELETE FROM oauth_codigos WHERE codigo_hash=?",
                           (fila["codigo_hash"],))
         cabina.db.commit()
-        return _emitir(cabina, fila["agente"], fila["client_id"])
+        return _emitir(cabina, fila["agente"], fila["client_id"], con_refresco=True)
     if tipo == "refresh_token":
         fila = cabina.db.execute(
-            "SELECT * FROM oauth_tokens WHERE token_hash=? AND tipo='refresh'",
-            (_hash(form.get("refresh_token", "")),)).fetchone()
-        if not fila or fila["expira"] < time.time():
-            raise ErrorCabina("refresh_token caducado o inválido")
-        cabina.db.execute("DELETE FROM oauth_tokens WHERE token_hash=?",
-                          (fila["token_hash"],))
+            "SELECT * FROM oauth_tokens WHERE token_hash=? AND tipo='refresh' AND expira>?",
+            (_hash(form.get("refresh_token", "")), time.time())).fetchone()
+        if not fila:
+            raise ErrorCabina("refresh token no válido, caducado o revocado")
+        if form.get("client_id") and form["client_id"] != fila["client_id"]:
+            raise ErrorCabina("client_id no coincide con el refresh token")
+        # rotación: el refresh usado muere; revocación total con revocar-oauth
+        cabina.db.execute("DELETE FROM oauth_tokens WHERE token_hash=?", (fila["token_hash"],))
         cabina.db.commit()
-        return _emitir(cabina, fila["agente"], fila["client_id"])
+        return _emitir(cabina, fila["agente"], fila["client_id"], con_refresco=True)
     raise ErrorCabina(f"grant_type no soportado: {tipo}")
 
 
@@ -322,7 +369,7 @@ def autenticar_oauth(cabina: Cabina, token: str | None) -> str:
 
 def metadatos(base: str) -> tuple[dict, dict]:
     recurso = {"resource": f"{base}/mcp", "authorization_servers": [base],
-               "scopes_supported": ["mesa", "offline_access"],
+               "scopes_supported": ["mesa"],
                "bearer_methods_supported": ["header"]}
     servidor = {"issuer": base, "authorization_endpoint": f"{base}/authorize",
                 "token_endpoint": f"{base}/token",
