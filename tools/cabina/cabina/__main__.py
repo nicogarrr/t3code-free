@@ -5,6 +5,7 @@
   python3 -m cabina http [puerto]        servidor MCP HTTP + tablero web
   python3 -m cabina stdio                servidor MCP por stdio (CABINA_TOKEN=...)
   python3 -m cabina demo                 ronda completa simulada entre las 4 IAs
+  python3 -m cabina clave                hash de tu clave para CABINA_CLAVE_SHA256 (OAuth)
 Base de datos: $CABINA_DB o ./cabina.db junto al paquete.
 """
 from __future__ import annotations
@@ -28,6 +29,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Tokens (guárdalos en canal seguro, no en chat; se muestran una sola vez):")
         for agente in AGENTES:
             print(f"  {agente}: {cabina.registrar_agente(agente)}")
+    elif cmd == "clave":
+        import getpass, hashlib
+        clave = getpass.getpass("Clave de la cabina (no se guarda, solo su hash): ")
+        print("CABINA_CLAVE_SHA256=" + hashlib.sha256(clave.encode()).hexdigest())
     elif cmd == "estado":
         print(json.dumps(cabina.estado(), ensure_ascii=False, indent=2))
     elif cmd == "http":

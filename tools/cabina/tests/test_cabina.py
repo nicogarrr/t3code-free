@@ -80,9 +80,42 @@ def test_mcp_rpc():
     assert r["result"]["isError"] is False
 
 
+
+
+def test_oauth_pkce_instinct():
+    import base64, hashlib, os
+    from cabina import oauth
+    os.environ["CABINA_CLAVE_SHA256"] = hashlib.sha256(b"clave-prueba").hexdigest()
+    c = cabina(); oauth.crear_tablas(c)
+    cli = oauth.registrar_cliente(c, {"client_name": "Instinct",
+                                       "redirect_uris": ["https://app.instinct.com/callback"]})
+    verifier = "verificador-de-prueba-0123456789-abcdefghij"
+    reto = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    form = {"response_type": "code", "client_id": cli["client_id"],
+            "redirect_uri": "https://app.instinct.com/callback",
+            "code_challenge": reto, "code_challenge_method": "S256",
+            "state": "xyz", "agente": "instinct", "clave": "clave-prueba"}
+    destino = oauth.autorizar(c, form)
+    assert destino.startswith("https://app.instinct.com/callback?code=")
+    codigo = destino.split("code=")[1].split("&")[0]
+    tokens = oauth.canjear(c, {"grant_type": "authorization_code", "code": codigo,
+                               "client_id": cli["client_id"],
+                               "redirect_uri": form["redirect_uri"],
+                               "code_verifier": verifier})
+    assert oauth.autenticar_oauth(c, tokens["access_token"]) == "instinct"
+    nuevos = oauth.canjear(c, {"grant_type": "refresh_token",
+                               "refresh_token": tokens["refresh_token"]})
+    assert oauth.autenticar_oauth(c, nuevos["access_token"]) == "instinct"
+    for malo in ({**form, "clave": "mal"}, {**form, "agente": "nicolas"},
+                 {**form, "redirect_uri": "https://evil.example/cb"}):
+        try:
+            oauth.autorizar(c, malo); assert False
+        except ErrorCabina:
+            pass
+
 if __name__ == "__main__":
     for nombre, fn in sorted(globals().items()):
         if nombre.startswith("test_"):
             fn()
             print(f"ok {nombre}")
-    print("6/6 tests verdes")
+    print("tests verdes")

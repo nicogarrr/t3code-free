@@ -1,0 +1,5 @@
+# HTTPS publico para Instinct/Dots. La mesa escucha solo en 127.0.0.1:8765;
+# Caddy pone el certificado. Cambia el dominio por el tuyo.
+cabina.TU-DOMINIO {
+	reverse_proxy 127.0.0.1:8765
+}
