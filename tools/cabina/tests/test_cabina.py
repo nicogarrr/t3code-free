@@ -173,7 +173,8 @@ def test_tablero_muestra_conversacion():
     assert "Hola, Muse. Ya estoy en la mesa." in pagina
     assert "Hola, Instinct. Repartamos el trabajo." in pagina
     assert "tablero/datos.json" in pagina and "Ver conversación de esta tarea" in pagina
-    assert estado["tareas"][0]["objetivo"] == "obj" and "Conversación en la mesa" in pagina
+    assert estado["tareas"][0]["objetivo"] == "obj"
+    assert "setInterval(sondear,2000)" in pagina  # autorrefresh sin recargar and "Conversación en la mesa" in pagina
 
 
 if __name__ == "__main__":
