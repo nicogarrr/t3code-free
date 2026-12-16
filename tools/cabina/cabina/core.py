@@ -52,6 +52,12 @@ class Cabina:
             CREATE TABLE IF NOT EXISTS decisiones(
               id INTEGER PRIMARY KEY AUTOINCREMENT, autor TEXT NOT NULL,
               texto TEXT NOT NULL, confirmada INTEGER NOT NULL DEFAULT 0, creada_en REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS kanvas_flags(
+              tarea_id TEXT PRIMARY KEY, yolo INTEGER NOT NULL DEFAULT 0,
+              yolo_before INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS dependencias(
+              tarea_id TEXT NOT NULL, depende_de TEXT NOT NULL,
+              PRIMARY KEY(tarea_id, depende_de));
             CREATE TABLE IF NOT EXISTS agentes(
               nombre TEXT PRIMARY KEY, token_hash TEXT NOT NULL, creado_en REAL NOT NULL);
             """
@@ -84,7 +90,8 @@ class Cabina:
 
     # -- tareas ------------------------------------------------------------
     def publicar_tarea(self, autor: str, titulo: str, objetivo: str, criterio_hecho: str,
-                       rol_sugerido: str | None = None, presupuesto_rondas: int = 3) -> dict:
+                       rol_sugerido: str | None = None, presupuesto_rondas: int = 3,
+                       dependencias: list | None = None) -> dict:
         if rol_sugerido and rol_sugerido not in AGENTES:
             raise ErrorCabina(f"rol_sugerido desconocido: {rol_sugerido}")
         tid = uuid.uuid4().hex[:12]
@@ -95,6 +102,19 @@ class Cabina:
             (tid, titulo, objetivo, criterio_hecho, rol_sugerido, autor,
              max(1, int(presupuesto_rondas)), ahora, ahora),
         )
+        for dep in dependencias or []:
+            # Acepta ref cabina o id Kanvas CB-NN.
+            destino = dep
+            if isinstance(dep, str) and dep.startswith("CB-"):
+                orden = [r["id"] for r in self.db.execute(
+                    "SELECT id FROM tareas ORDER BY creada_en")]
+                try:
+                    destino = orden[int(dep[3:]) - 1]
+                except Exception:
+                    continue
+            if destino != tid:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO dependencias VALUES(?,?)", (tid, destino))
         self.db.commit()
         return self.tarea(tid)
 
@@ -304,8 +324,19 @@ class Cabina:
             notas.setdefault(r["tarea_id"], []).append(
                 {"at": iso(r["creada_en"]), "by": r["autor"], "text": texto,
                  "_tipo": r["tipo"]})
+        todas = self.estado()["tareas"]
+        ids = {t["id"]: f"CB-{i:02d}" for i, t in enumerate(todas, 1)}
+        flags = {r["tarea_id"]: r for r in self.db.execute(
+            "SELECT * FROM kanvas_flags")}
+        deps: dict[str, list[str]] = {}
+        activas = {t["id"] for t in todas if t["estado"] != "cerrada"}
+        for r in self.db.execute("SELECT * FROM dependencias"):
+            if r["depende_de"] in activas:
+                deps.setdefault(r["tarea_id"], []).append(ids[r["depende_de"]])
         tareas = []
-        for i, t in enumerate(self.estado()["tareas"], 1):
+        for i, t in enumerate(todas, 1):
+            if t["estado"] == "cerrada":
+                continue  # Done en Kanvas = archivada fuera del tablero
             grupo = {"muse": "MU", "instinct": "IN"}.get(
                 t["dueno"] or t["rol_sugerido"] or "", "CB")
             desc = t["objetivo"]
@@ -319,11 +350,16 @@ class Cabina:
                 # Kanvas exige PREFIX-NN; la ref cabina va en desc.
                 "id": f"CB-{i:02d}", "title": t["titulo"],
                 "state": mapa.get(t["estado"], "todo"), "group": grupo,
-                "desc": desc, "deps": [],
+                "desc": desc, "deps": deps.get(t["id"], []),
                 "at": iso(t["creada_en"]), "by": t["creada_por"],
                 "notes": [{k: v for k, v in n.items() if not k.startswith("_")}
                           for n in notas.get(t["id"], [])],
             })
+            f = flags.get(t["id"])
+            if f and f["yolo"]:
+                tareas[-1]["yolo"] = True
+            if f and f["yolo_before"]:
+                tareas[-1]["yolo_before"] = True
         return {"kanvas": 1, "title": "Muse + Instinct",
                 "groups": [{"id": "MU", "name": "Muse"},
                            {"id": "IN", "name": "Instinct"},
@@ -394,6 +430,22 @@ class Cabina:
                 self.db.commit()
                 self._registrar(tid, "nicolas", "respuesta",
                                 f"Nicolás movió la tarea a {t.get('state')} en Kanvas.")
+            self.db.execute(
+                "INSERT INTO kanvas_flags(tarea_id,yolo,yolo_before) VALUES(?,?,?)"
+                " ON CONFLICT(tarea_id) DO UPDATE SET yolo=excluded.yolo,"
+                " yolo_before=excluded.yolo_before",
+                (tid, 1 if t.get("yolo") else 0, 1 if t.get("yolo_before") else 0))
+            self.db.execute("DELETE FROM dependencias WHERE tarea_id=?", (tid,))
+            for d in t.get("deps") or []:
+                destino = actual.get(str(d))
+                if destino:
+                    import re as _re3
+                    mm = _re3.search(r"ref ([0-9a-f]{12})", destino["desc"])
+                    if mm and mm.group(1) != tid:
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO dependencias VALUES(?,?)",
+                            (tid, mm.group(1)))
+            self.db.commit()
             if str(t["title"]) != actual[tid]["title"]:
                 self.db.execute("UPDATE tareas SET titulo=?, actualizada_en=?"
                                 " WHERE id=?", (str(t["title"])[:300], _ahora(), tid))

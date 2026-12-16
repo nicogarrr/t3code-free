@@ -35,7 +35,8 @@ HERRAMIENTAS = [
     ("mesa_estado", "Tablero: tareas por estado, dueños y decisiones recientes.", {}),
     ("mesa_publicar_tarea", "Publica una tarea para cualquier IA de la cabina.",
      {"titulo": "string", "objetivo": "string", "criterio_hecho": "string",
-      "rol_sugerido": "string", "presupuesto_rondas": "integer"}),
+      "rol_sugerido": "string", "presupuesto_rondas": "integer",
+      "dependencias": "array"}),
     ("mesa_reclamar", "Reclama una tarea abierta con bloqueo exclusivo (lock+lease).",
      {"tarea_id": "string"}),
     ("mesa_liberar", "Libera una tarea que tienes reclamada.", {"tarea_id": "string"}),
@@ -88,7 +89,8 @@ def ejecutar(cabina: Cabina, agente: str, nombre: str, args: dict):
         return cabina.tarea(a["tarea_id"])
     if nombre == "mesa_publicar_tarea":
         return cabina.publicar_tarea(agente, a["titulo"], a["objetivo"], a["criterio_hecho"],
-                                     a.get("rol_sugerido"), a.get("presupuesto_rondas", 3))
+                                     a.get("rol_sugerido"), a.get("presupuesto_rondas", 3),
+                                     a.get("dependencias"))
     if nombre == "mesa_reclamar":
         return cabina.reclamar(agente, a["tarea_id"])
     if nombre == "mesa_liberar":
