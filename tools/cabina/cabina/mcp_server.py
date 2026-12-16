@@ -363,7 +363,20 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                     return self._json(200, cabina.export_kanvas(),
                                       {"Cache-Control": "no-store"})
                 if ruta.path == "/api/boards":
-                    return self._proxy_kanvas("/api/boards")
+                    # Kanvas oficial nombra el tablero "cabina" (carpeta);
+                    # la ruta pública es /kanvas/, así que se renombra para
+                    # que no salte "this board was closed in Kanvas".
+                    try:
+                        with urllib.request.urlopen(
+                                kanvas_upstream + "/api/boards", timeout=5) as r:
+                            info = json.loads(r.read())
+                        for b in info.get("boards", []):
+                            b["name"] = "kanvas"; b.pop("path", None)
+                        info["manage"] = False
+                        return self._json(200, info, {"Cache-Control": "no-store"})
+                    except Exception:
+                        return self._json(200, {"boards": [{"name": "kanvas",
+                            "title": "Muse + Instinct"}], "manage": False})
                 if ruta.path == "/kanvas/api/phone":
                     return self._proxy_kanvas("/cabina/api/phone")
                 if ruta.path == "/kanvas/api/board":
