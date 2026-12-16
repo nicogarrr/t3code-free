@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
-AGENTES = ("muse", "instinct", "dots", "opencode", "nicolas")
+AGENTES = ("muse", "instinct", "dots", "opencode", "tab", "nicolas")
 ESTADOS = ("abierta", "reclamada", "entregada", "en_revision", "cerrada", "escalada")
 LEASE_DEFECTO_S = 3600
 
@@ -118,19 +118,174 @@ class Cabina:
         self.db.commit()
         return self.tarea(tid)
 
+    def resolver_id(self, tid: str) -> str:
+        """Acepta ref cabina (12 hex) o id Kanvas CB-NN indistintamente."""
+        tid = str(tid or "").strip()
+        if self.db.execute("SELECT 1 FROM tareas WHERE id=?", (tid,)).fetchone():
+            return tid
+        if tid.upper().startswith("CB-"):
+            orden = [r["id"] for r in self.db.execute(
+                "SELECT id FROM tareas ORDER BY creada_en, id")]
+            try:
+                return orden[int(tid[3:]) - 1]
+            except Exception:
+                pass
+        raise ErrorCabina(f"tarea no existe: {tid} (usa ref cabina o id Kanvas CB-NN de mesa_estado)")
+
+    def _kanvas_ids(self) -> dict:
+        return {r["id"]: f"CB-{i:02d}" for i, r in enumerate(self.db.execute(
+            "SELECT id FROM tareas ORDER BY creada_en, id"), 1)}
+
+    _MAPA_KANVAS = {"abierta": "todo", "reclamada": "doing", "entregada": "review",
+                    "en_revision": "review", "cerrada": "done", "escalada": "review"}
+
+    def _enriquecer(self, t: dict, kids: dict | None = None) -> dict:
+        kids = kids or self._kanvas_ids()
+        t["kanvas_id"] = kids.get(t["id"])
+        t["estado_kanvas"] = self._MAPA_KANVAS.get(t["estado"], "todo")
+        deps = [r["depende_de"] for r in self.db.execute(
+            "SELECT depende_de FROM dependencias WHERE tarea_id=?", (t["id"],))]
+        t["dependencias"] = [{"id": d, "kanvas_id": kids.get(d)} for d in deps]
+        bloqueos = []
+        for d in deps:
+            f = self.db.execute("SELECT estado,titulo FROM tareas WHERE id=?", (d,)).fetchone()
+            if f and f["estado"] != "cerrada":
+                bloqueos.append({"id": d, "kanvas_id": kids.get(d),
+                                 "titulo": f["titulo"], "estado": f["estado"]})
+        t["bloqueada_por"] = bloqueos
+        flag = self.db.execute("SELECT yolo,yolo_before FROM kanvas_flags WHERE tarea_id=?",
+                               (t["id"],)).fetchone()
+        t["yolo"] = bool(flag and flag["yolo"])
+        ult = self.db.execute(
+            "SELECT id,autor,tipo,creada_en FROM registros WHERE tarea_id=? ORDER BY id DESC LIMIT 1",
+            (t["id"],)).fetchone()
+        t["mensajes"] = self.db.execute(
+            "SELECT COUNT(*) c FROM registros WHERE tarea_id=?", (t["id"],)).fetchone()["c"]
+        t["ultimo_mensaje"] = dict(ult) if ult else None
+        return t
+
     def tarea(self, tid: str) -> dict:
+        tid = self.resolver_id(tid)
         fila = self.db.execute("SELECT * FROM tareas WHERE id=?", (tid,)).fetchone()
-        if not fila:
-            raise ErrorCabina(f"tarea no existe: {tid}")
-        t = dict(fila)
+        t = self._enriquecer(dict(fila))
         t["registros"] = [self._registro(r) for r in self.db.execute(
             "SELECT * FROM registros WHERE tarea_id=? ORDER BY id", (tid,))]
         return t
 
+    def mover_tarea(self, agente: str, tid: str, destino: str,
+                    motivo: str | None = None) -> dict:
+        """Mueve una tarea en Kanvas (proposed/todo/doing/review/done o nombres
+        cabina). Nadie cierra su propia tarea: done exige otro agente (o
+        Nicolás) desde review; para cerrar con nota usa mesa_veredicto."""
+        tid = self.resolver_id(tid)
+        destino = str(destino or "").strip().lower()
+        inverso = {"proposed": "abierta", "todo": "abierta", "doing": "reclamada",
+                   "review": "en_revision", "done": "cerrada",
+                   "abierta": "abierta", "reclamada": "reclamada",
+                   "en_revision": "en_revision", "cerrada": "cerrada",
+                   "escalada": "escalada"}
+        if destino not in inverso:
+            raise ErrorCabina("destino no válido: usa proposed|todo|doing|review|done")
+        nuevo = inverso[destino]
+        t = self.tarea(tid)
+        if nuevo == t["estado"]:
+            return t
+        if nuevo == "cerrada" and agente != "nicolas":
+            if t["estado"] != "en_revision":
+                raise ErrorCabina("done solo desde review: entrega primero con mesa_entregar")
+            if t["dueno"] == agente:
+                raise ErrorCabina("nadie cierra su propia tarea: pide veredicto a otro agente")
+        dueno, lease = t["dueno"], t["lease_hasta"]
+        if nuevo == "reclamada":
+            if t["estado"] == "reclamada" and t["dueno"] not in (None, agente) and agente != "nicolas":
+                raise ErrorCabina(f"reclamada por {t['dueno']}: no puedes robársela, pregúntale en la tarea")
+            dueno, lease = agente, _ahora() + LEASE_DEFECTO_S
+        elif nuevo == "abierta":
+            dueno, lease = None, None
+        elif nuevo in ("cerrada", "escalada"):
+            lease = None
+        self.db.execute(
+            "UPDATE tareas SET estado=?, dueno=?, lease_hasta=?, actualizada_en=? WHERE id=?",
+            (nuevo, dueno, lease, _ahora(), tid))
+        self.db.commit()
+        self._registrar(tid, agente, "respuesta",
+                        f"{agente} movió la tarea a {destino} ({nuevo}) en Kanvas."
+                        + (f" Motivo: {motivo}" if motivo else ""))
+        return self.tarea(tid)
+
+    def editar_tarea(self, agente: str, tid: str, titulo=None, objetivo=None,
+                     criterio_hecho=None, rol_sugerido=None, dependencias=None,
+                     yolo=None) -> dict:
+        tid = self.resolver_id(tid)
+        if rol_sugerido and rol_sugerido not in AGENTES:
+            raise ErrorCabina(f"rol_sugerido desconocido: {rol_sugerido} (válidos: {', '.join(AGENTES)})")
+        cambios = {}
+        for campo, valor in (("titulo", titulo), ("objetivo", objetivo),
+                             ("criterio_hecho", criterio_hecho),
+                             ("rol_sugerido", rol_sugerido)):
+            if valor is not None:
+                cambios[campo] = str(valor)[:2000]
+        if cambios:
+            sets = ", ".join(f"{c}=?" for c in cambios)
+            self.db.execute(f"UPDATE tareas SET {sets}, actualizada_en=? WHERE id=?",
+                            (*cambios.values(), _ahora(), tid))
+        if dependencias is not None:
+            self.db.execute("DELETE FROM dependencias WHERE tarea_id=?", (tid,))
+            for dep in dependencias:
+                destino = self.resolver_id(dep)
+                if destino != tid:
+                    self.db.execute("INSERT OR IGNORE INTO dependencias VALUES(?,?)",
+                                    (tid, destino))
+            cambios["dependencias"] = dependencias
+        if yolo is not None:
+            self.db.execute(
+                "INSERT INTO kanvas_flags(tarea_id,yolo) VALUES(?,?) "
+                "ON CONFLICT(tarea_id) DO UPDATE SET yolo=excluded.yolo",
+                (tid, 1 if yolo else 0))
+            cambios["yolo"] = bool(yolo)
+        self.db.commit()
+        if cambios:
+            self._registrar(tid, agente, "respuesta",
+                            f"{agente} editó la tarea: {', '.join(cambios)}.")
+        return self.tarea(tid)
+
+    def mensajes(self, desde_id: int = 0, limite: int = 50,
+                 tarea_id: str | None = None, autor: str | None = None) -> dict:
+        """Conversación incremental: guarda ultimo_id y pide solo lo nuevo."""
+        limite = max(1, min(int(limite or 50), 200))
+        sql = ("SELECT r.id,r.tarea_id,t.titulo AS tarea_titulo,r.autor,r.tipo,"
+               "r.cuerpo,r.evidencia,r.nota,r.creada_en FROM registros r "
+               "JOIN tareas t ON t.id=r.tarea_id WHERE r.id>?")
+        args: list = [int(desde_id or 0)]
+        if tarea_id:
+            sql += " AND r.tarea_id=?"; args.append(self.resolver_id(tarea_id))
+        if autor:
+            sql += " AND r.autor=?"; args.append(autor)
+        filas = [dict(r) for r in self.db.execute(sql + " ORDER BY r.id LIMIT ?", (*args, limite))]
+        kids = self._kanvas_ids()
+        for m in filas:
+            m["evidencia"] = self._evidencia(m["evidencia"])
+            m["kanvas_id"] = kids.get(m["tarea_id"])
+        return {"mensajes": filas,
+                "ultimo_id": filas[-1]["id"] if filas else int(desde_id or 0),
+                "hay_mas": len(filas) == limite}
+
     @staticmethod
-    def _registro(r: sqlite3.Row) -> dict:
+    def _evidencia(v) -> list:
+        # Tolerante: filas escritas fuera de _registrar pueden traer texto
+        # plano (p. ej. un enlace PR); no debe romper ficha ni sync Kanvas.
+        if isinstance(v, list):
+            return v
+        try:
+            x = json.loads(v or "[]")
+        except Exception:
+            return [v] if v else []
+        return x if isinstance(x, list) else [x]
+
+    @classmethod
+    def _registro(cls, r: sqlite3.Row) -> dict:
         d = dict(r)
-        d["evidencia"] = json.loads(d["evidencia"])
+        d["evidencia"] = cls._evidencia(d["evidencia"])
         return d
 
     def _expirar_leases(self) -> None:
@@ -142,6 +297,7 @@ class Cabina:
         self.db.commit()
 
     def reclamar(self, agente: str, tid: str, lease_s: int = LEASE_DEFECTO_S) -> dict:
+        tid = self.resolver_id(tid)
         self._expirar_leases()
         cur = self.db.execute(
             "UPDATE tareas SET estado='reclamada', dueno=?, lease_hasta=?, actualizada_en=? "
@@ -156,6 +312,7 @@ class Cabina:
         return self.tarea(tid)
 
     def liberar(self, agente: str, tid: str) -> dict:
+        tid = self.resolver_id(tid)
         cur = self.db.execute(
             "UPDATE tareas SET estado='abierta', dueno=NULL, lease_hasta=NULL, actualizada_en=? "
             "WHERE id=? AND dueno=? AND estado='reclamada'", (_ahora(), tid, agente))
@@ -173,6 +330,7 @@ class Cabina:
         self.db.commit()
 
     def entregar(self, agente: str, tid: str, resumen: str, evidencia: list[str]) -> dict:
+        tid = self.resolver_id(tid)
         t = self.tarea(tid)
         if t["dueno"] != agente or t["estado"] != "reclamada":
             raise ErrorCabina("solo el dueño con lock puede entregar")
@@ -187,6 +345,7 @@ class Cabina:
 
     def veredicto(self, agente: str, tid: str, nota: float, hallazgos: str,
                   bloqueantes: list[str] | None = None) -> dict:
+        tid = self.resolver_id(tid)
         t = self.tarea(tid)
         if t["estado"] != "en_revision":
             raise ErrorCabina(f"veredicto solo en revisión (estado={t['estado']})")
@@ -210,18 +369,18 @@ class Cabina:
 
     def preguntar(self, agente: str, tid: str, a_quien: str, pregunta: str) -> dict:
         if a_quien not in AGENTES:
-            raise ErrorCabina(f"destinatario desconocido: {a_quien}")
-        self.tarea(tid)
+            raise ErrorCabina(f"destinatario desconocido: {a_quien} (válidos: {', '.join(AGENTES)})")
+        tid = self.resolver_id(tid)
         self._registrar(tid, agente, "pregunta", f"@{a_quien}: {pregunta}")
         return self.tarea(tid)
 
     def responder(self, agente: str, tid: str, respuesta: str) -> dict:
-        self.tarea(tid)
+        tid = self.resolver_id(tid)
         self._registrar(tid, agente, "respuesta", respuesta)
         return self.tarea(tid)
 
     def escalar(self, agente: str, tid: str, motivo: str) -> dict:
-        self.tarea(tid)
+        tid = self.resolver_id(tid)
         self._registrar(tid, agente, "escalado", motivo)
         self.db.execute(
             "UPDATE tareas SET estado='escalada', actualizada_en=? WHERE id=?", (_ahora(), tid))
@@ -237,7 +396,7 @@ class Cabina:
         self.db.commit()
         return {"id": cur.lastrowid, "autor": agente, "texto": texto, "confirmada": bool(confirmada)}
 
-    def estado(self) -> dict:
+    def estado(self, agente: str | None = None) -> dict:
         self._expirar_leases()
         tareas = [dict(r) for r in self.db.execute(
             "SELECT id,titulo,objetivo,criterio_hecho,estado,dueno,rol_sugerido,rondas,presupuesto_rondas,creada_por,creada_en,actualizada_en "
@@ -255,10 +414,43 @@ class Cabina:
             " FROM registros r JOIN tareas t ON t.id = r.tarea_id"
             " ORDER BY r.id DESC LIMIT 100")]
         for m in mensajes:
-            m["evidencia"] = json.loads(m["evidencia"])
+            m["evidencia"] = self._evidencia(m["evidencia"])
         mensajes.reverse()
-        return {"conteo": conteo, "tareas": tareas, "decisiones": decisiones,
-                "mensajes": mensajes, "agentes": list(AGENTES)}
+        kids = self._kanvas_ids()
+        for t in tareas:
+            self._enriquecer(t, kids)
+        for m in mensajes:
+            m["kanvas_id"] = kids.get(m["tarea_id"])
+        salida = {"conteo": conteo, "tareas": tareas, "decisiones": decisiones,
+                  "mensajes": mensajes, "agentes": list(AGENTES),
+                  "ultimo_mensaje_id": mensajes[-1]["id"] if mensajes else 0,
+                  "ayuda": ("Flujo: mesa_estado -> mesa_reclamar -> trabaja -> mesa_entregar "
+                            "con evidencia -> otro agente da mesa_veredicto. Ids: vale ref "
+                            "cabina o CB-NN de Kanvas en todas las herramientas. Mover en "
+                            "Kanvas: mesa_mover_tarea. Novedades: mesa_mensajes con desde_id.")}
+        warnings = []
+        for t in tareas:
+            if t["estado"] == "reclamada" and t["bloqueada_por"]:
+                warnings.append({"kanvas_id": t["kanvas_id"], "tipo": "doing_bloqueada",
+                                 "texto": f"{t['kanvas_id']} está doing pero depende de "
+                                          + ", ".join(b["kanvas_id"] for b in t["bloqueada_por"])
+                                          + " sin terminar: quita la dependencia con mesa_editar_tarea o muévela a todo con mesa_mover_tarea."})
+            if t["estado"] == "escalada":
+                warnings.append({"kanvas_id": t["kanvas_id"], "tipo": "escalada",
+                                 "texto": f"{t['kanvas_id']} está escalada a Nicolás."})
+            if t["estado"] == "en_revision" and agente and t["dueno"] != agente:
+                warnings.append({"kanvas_id": t["kanvas_id"], "tipo": "veredicto_pendiente",
+                                 "texto": f"{t['kanvas_id']} espera tu veredicto (mesa_veredicto)."})
+        salida["warnings"] = warnings
+        if agente:
+            salida["tu"] = {
+                "agente": agente,
+                "reclamadas_por_ti": [t["kanvas_id"] for t in tareas if t["dueno"] == agente and t["estado"] == "reclamada"],
+                "esperando_tu_veredicto": [t["kanvas_id"] for t in tareas if t["estado"] == "en_revision" and t["dueno"] != agente],
+                "abiertas_para_ti": [t["kanvas_id"] for t in tareas if t["estado"] == "abierta" and not t["bloqueada_por"] and t["rol_sugerido"] in (None, agente)],
+                "bloqueadas": [t["kanvas_id"] for t in tareas if t["bloqueada_por"] and t["estado"] != "cerrada"],
+            }
+        return salida
 
     def export_kanvas(self) -> dict:
         """Exporta la mesa al modelo de tablero de Kanvas (XMihura/Kanvas, MIT).
@@ -279,7 +471,7 @@ class Cabina:
                 " FROM registros ORDER BY id"):
             notas.setdefault(r["tarea_id"], []).append({
                 "autor": r["autor"], "tipo": r["tipo"], "texto": r["cuerpo"],
-                "evidencia": json.loads(r["evidencia"]), "nota": r["nota"],
+                "evidencia": self._evidencia(r["evidencia"]), "nota": r["nota"],
                 "creada_en": r["creada_en"]})
         return {
             "formato": "cabina-kanvas-v1",
@@ -316,7 +508,7 @@ class Cabina:
                 "SELECT tarea_id, autor, tipo, cuerpo, evidencia, nota, creada_en"
                 " FROM registros ORDER BY id"):
             texto = r["cuerpo"]
-            ev = json.loads(r["evidencia"])
+            ev = self._evidencia(r["evidencia"])
             if r["nota"] is not None:
                 texto += f"\n\n**Veredicto: {r['nota']:g}/10**"
             if ev:
@@ -337,7 +529,7 @@ class Cabina:
         for i, t in enumerate(todas, 1):
             if t["estado"] == "cerrada":
                 continue  # Done en Kanvas = archivada fuera del tablero
-            grupo = {"muse": "MU", "instinct": "IN"}.get(
+            grupo = {"muse": "MU", "instinct": "IN", "tab": "TA"}.get(
                 t["dueno"] or t["rol_sugerido"] or "", "CB")
             desc = t["objetivo"]
             if t["criterio_hecho"]:
@@ -363,6 +555,7 @@ class Cabina:
         return {"kanvas": 1, "title": "Muse + Instinct",
                 "groups": [{"id": "MU", "name": "Muse"},
                            {"id": "IN", "name": "Instinct"},
+                           {"id": "TA", "name": "Tab"},
                            {"id": "CB", "name": "Mesa"}],
                 "tasks": tareas}
 
