@@ -202,6 +202,42 @@ def test_frontend_kanvas():
     b2 = c.aplicar_tablero_kanvas(b)
     assert b2["tasks"][0]["notes"][-1]["by"] == "nicolas"
 
+def test_mcp_mejorado_mover_editar_mensajes():
+    c = cabina()
+    a = c.publicar_tarea("nicolas", "A", "obj", "hecho", "instinct")
+    b = c.publicar_tarea("nicolas", "B", "obj", "hecho", "muse", dependencias=["CB-01"])
+    e = c.estado("instinct")
+    assert e["tareas"][1]["kanvas_id"] == "CB-02"
+    assert e["tareas"][1]["bloqueada_por"][0]["kanvas_id"] == "CB-01"
+    assert e["warnings"] == []
+    c.mover_tarea("muse", "CB-02", "doing")
+    w = c.estado("muse")["warnings"]
+    assert w and w[0]["tipo"] == "doing_bloqueada" and "CB-01" in w[0]["texto"]
+    c.mover_tarea("muse", "CB-02", "todo")
+    assert e["tu"]["abiertas_para_ti"] == ["CB-01"] and e["tu"]["bloqueadas"] == ["CB-02"]
+    # ids Kanvas en todas las herramientas
+    assert c.reclamar("instinct", "CB-01")["estado_kanvas"] == "doing"
+    assert c.mover_tarea("instinct", "CB-01", "todo")["estado"] == "abierta"
+    c.mover_tarea("instinct", "CB-01", "doing")
+    try:
+        c.mover_tarea("instinct", "CB-01", "done"); assert False
+    except ErrorCabina:
+        pass  # done solo desde review y nunca la propia
+    c.entregar("instinct", "CB-01", "hecho", ["https://example.com/pr/1"])
+    assert c.mover_tarea("muse", "CB-01", "done")["estado"] == "cerrada"
+    assert c.estado("muse")["tu"]["abiertas_para_ti"] == ["CB-02"]
+    ed = c.editar_tarea("muse", "CB-02", titulo="B2", yolo=True, dependencias=[])
+    assert ed["titulo"] == "B2" and ed["yolo"] is True and ed["dependencias"] == []
+    m = c.mensajes(desde_id=0, limite=2)
+    assert len(m["mensajes"]) == 2 and m["hay_mas"]
+    m2 = c.mensajes(desde_id=m["ultimo_id"], tarea_id="CB-02")
+    assert all(x["kanvas_id"] == "CB-02" for x in m2["mensajes"])
+    nombres = {h["name"] for h in herramientas_mcp()}
+    assert {"mesa_mover_tarea", "mesa_editar_tarea", "mesa_mensajes"} <= nombres
+    init = manejar_rpc(c, "muse", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert "mesa_mover_tarea" in init["result"]["instructions"]
+
+
 if __name__ == "__main__":
     for nombre, fn in sorted(globals().items()):
         if nombre.startswith("test_"):

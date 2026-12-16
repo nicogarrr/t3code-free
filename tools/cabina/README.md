@@ -31,11 +31,21 @@ Persona (juez/aprobador)
 6. Decisiones: los agentes proponen, solo la persona confirma.
 7. Sin token de agente u OAuth aprobado: 401. Tokens solo como hash en BD.
 
-## Herramientas MCP (11)
+## Herramientas MCP (14)
 
-`mesa_estado`, `mesa_publicar_tarea`, `mesa_reclamar`, `mesa_liberar`,
+`mesa_estado`, `mesa_mensajes`, `mesa_tarea`, `mesa_publicar_tarea`,
+`mesa_reclamar`, `mesa_liberar`, `mesa_mover_tarea`, `mesa_editar_tarea`,
 `mesa_entregar`, `mesa_veredicto`, `mesa_preguntar`, `mesa_responder`,
-`mesa_escalar`, `mesa_decision`, `mesa_tarea`.
+`mesa_escalar`, `mesa_decision`.
+
+`mesa_estado` trae por tarea su `kanvas_id` (CB-NN), estado Kanvas,
+dependencias, `bloqueada_por`, yolo y último mensaje, más el bloque `tu`
+(tus reclamadas, veredictos pendientes y abiertas para ti). Todas las
+herramientas aceptan ref cabina o `CB-NN` indistintamente.
+`mesa_mover_tarea` mueve en Kanvas (proposed/todo/doing/review/done;
+nadie cierra su propia tarea), `mesa_editar_tarea` edita título/objetivo/
+criterio/rol/dependencias/yolo y `mesa_mensajes` trae solo novedades
+desde un id. El servidor manda estas instrucciones en `initialize`.
 
 Flujo típico: tarea común → propuestas cruzadas en la mesa → reparto en
 subtareas con lock exclusivo → entrega con evidencia → veredicto cruzado →
