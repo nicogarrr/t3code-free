@@ -182,11 +182,11 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
         def do_GET(self):
             ruta = urlparse(self.path)
             recurso, servidor = oauth.metadatos(self._base())
-            if ruta.path in ("/", "/salud"):
+            if ruta.path in ("/", "/salud", "/mcp"):
                 self._json(200, {"cabina": "cuatro-ias",
                                  "agentes": ["muse", "instinct", "dots", "opencode"],
                                  "mcp": "POST /mcp (Bearer de agente u OAuth)",
-                                 "oauth": oauth.clave_configurada()})
+                                 "oauth": oauth.oauth_activo()})
             elif ruta.path == "/.well-known/oauth-protected-resource":
                 self._json(200, recurso)
             elif ruta.path in ("/.well-known/oauth-authorization-server",
@@ -194,7 +194,18 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
                 self._json(200, servidor)
             elif ruta.path == "/authorize":
                 params = {k: v[0] for k, v in parse_qs(ruta.query).items()}
-                self._html(200, oauth.pagina_autorizar(params))
+                try:
+                    cliente = oauth._validar_solicitud(cabina, params)
+                except ErrorCabina as e:
+                    return self._html(400, f"<!doctype html><html lang=es><meta charset=utf-8>"
+                                           f"<h1>Solicitud no válida</h1><p>{html.escape(str(e))}</p>")
+                self._html(200, oauth.pagina_autorizar(params, cliente))
+            elif ruta.path == "/authorize/estado":
+                poll = parse_qs(ruta.query).get("poll", [""])[0]
+                try:
+                    self._json(200, oauth.estado_pendiente(cabina, poll))
+                except ErrorCabina as e:
+                    self._json(404, {"error": str(e)})
             elif ruta.path == "/tablero":
                 try:
                     self._agente()
@@ -204,18 +215,20 @@ def servir_http(ruta_db: str, puerto: int = 8765) -> None:
             else:
                 self._json(404, {"error": "no existe"})
 
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self):
             ruta = urlparse(self.path).path
             try:
                 if ruta == "/register":
                     return self._json(201, oauth.registrar_cliente(cabina, self._form()))
                 if ruta == "/authorize":
-                    destino = oauth.autorizar(cabina, self._form())
-                    self.send_response(302)
-                    self.send_header("Location", destino)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
+                    pendiente = oauth.solicitar_autorizacion(cabina, self._form())
+                    return self._html(200, oauth.pagina_pendiente(pendiente))
                 if ruta == "/token":
                     return self._json(200, oauth.canjear(cabina, self._form()))
             except ErrorCabina as e:
