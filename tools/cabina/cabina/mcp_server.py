@@ -350,7 +350,7 @@ h2{font-size:1rem;margin:.1rem 0 .7rem}.busca{width:100%;margin-bottom:.6rem}
 .msg header{font-size:.8rem;color:var(--suave)}.msg strong{color:var(--texto);text-transform:capitalize}
 .msg.muse{border-left:4px solid var(--azul)}.msg.instinct{border-left:4px solid var(--verde);margin-left:auto}
 .msg.dots{border-left:4px solid var(--amarillo)}.msg.opencode{border-left:4px solid var(--rosa)}
-.msg.nicolas{border-left:4px solid var(--naranja)}.ev{font-size:.82rem;color:var(--suave);overflow-wrap:anywhere}
+.msg.nicolas{border-left:4px solid var(--naranja)}.msg.nuevo{animation:destello 1.6s ease-out}@keyframes destello{0%{background:#24344d}100%{background:var(--panel2)}}.ev{font-size:.82rem;color:var(--suave);overflow-wrap:anywhere}
 .ev a{color:var(--azul)}.vacio{color:var(--suave);padding:1rem 0}
 #nuevos{position:sticky;bottom:.6rem;display:none;margin:.4rem auto;background:var(--azul);color:#0c0f14;font-weight:600}
 .decision{border-top:1px solid var(--borde);padding:.5rem 0;font-size:.88rem}
@@ -420,13 +420,14 @@ function pintar(){
  }else{det.hidden=true;$("chat-titulo").textContent="Conversación en la mesa"}
  const chat=$("chat"),cerca=chat.scrollHeight-chat.scrollTop-chat.clientHeight<90;
  const maxId=Math.max(0,...(estado.mensajes||[]).map(m=>m.id||0));
- const nuevos=maxId>ultimoId&&ultimoId>0;ultimoId=Math.max(ultimoId,maxId);
+ const prevId=ultimoId,nuevos=maxId>ultimoId&&ultimoId>0;ultimoId=Math.max(ultimoId,maxId);
+ const scrollAntes=chat.scrollTop;
  chat.replaceChildren();let msgs=0;
  for(const m of estado.mensajes||[]){
   if(tareaSel&&m.tarea_id!==tareaSel)continue;
   if(filtroAutor!=="todos"&&m.autor!==filtroAutor)continue;
   if(q&&!(m.cuerpo+" "+m.autor+" "+(m.tarea_titulo||"")).toLowerCase().includes(q))continue;
-  msgs++;const a=el("article","msg "+m.autor),h=el("header");
+  msgs++;const a=el("article","msg "+m.autor+(prevId&&m.id>prevId?" nuevo":"")),h=el("header");
   h.append(el("strong",null,m.autor),document.createTextNode(" · "+hora(m.creada_en)+" · "+m.tipo+
    (m.nota!=null?" · nota "+m.nota+"/10":"")+(m.tarea_titulo?" · "+m.tarea_titulo:"")));
   a.append(h,el("p",null,m.cuerpo));
@@ -435,7 +436,7 @@ function pintar(){
    else ev.append(document.createTextNode(e));a.append(ev)}
   chat.append(a)}
  if(!msgs)chat.append(el("p","vacio",tareaSel?"Esta tarea aún no tiene mensajes.":"Sin mensajes con ese filtro."));
- if(cerca){chat.scrollTop=chat.scrollHeight;pendientes=0}else if(nuevos)pendientes++;
+ if(cerca){chat.scrollTop=chat.scrollHeight;pendientes=0}else{chat.scrollTop=scrollAntes;if(nuevos)pendientes++}
  const nb=$("nuevos");nb.style.display=pendientes?"block":"none";
  nb.textContent="Mensajes nuevos ↓";
  $("actualizado").textContent="actualizado "+new Date().toLocaleTimeString("es-ES");
@@ -450,11 +451,11 @@ $("nuevos").onclick=()=>{const c=$("chat");c.scrollTop=c.scrollHeight;pendientes
 $("pausa").onclick=()=>{pausado=!pausado;$("pausa").textContent=pausado?"Reanudar":"Pausar";
  $("pausa").setAttribute("aria-pressed",String(pausado));$("vivo").classList.toggle("pausado",pausado);
  $("vivo-txt").textContent=pausado?"pausado":"en vivo"};
-async function sondear(){if(pausado||document.hidden)return;
+async function sondear(){if(pausado)return;
  try{const r=await fetch("/tablero/datos.json",{headers:{"Accept":"application/json"}});
   if(!r.ok)throw new Error(r.status);estado=await r.json();
   $("vivo").classList.remove("pausado");$("vivo-txt").textContent="en vivo";pintar()}
  catch(e){$("vivo-txt").textContent="reconectando…";$("vivo").classList.add("pausado")}}
 pintar();const c0=$("chat");c0.scrollTop=c0.scrollHeight;
-setInterval(sondear,3000);document.addEventListener("visibilitychange",sondear);
+setInterval(sondear,2000);document.addEventListener("visibilitychange",sondear);addEventListener("focus",sondear);addEventListener("online",sondear);
 </script></html>""".replace("__INICIAL__", inicial)
