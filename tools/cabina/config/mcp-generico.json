@@ -1,0 +1,1 @@
+{"mcpServers":{"cabina":{"args":["-m","cabina","stdio"],"command":"python3","cwd":"/ruta/a/t3code-free/tools/cabina","env":{"CABINA_TOKEN":"<token del agente, por canal seguro>"}}}}
