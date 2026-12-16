@@ -552,7 +552,7 @@ class Cabina:
                 tareas[-1]["yolo"] = True
             if f and f["yolo_before"]:
                 tareas[-1]["yolo_before"] = True
-        return {"kanvas": 1, "title": "Muse + Instinct",
+        return {"kanvas": 1, "title": "Muse + Instinct + Tab",
                 "groups": [{"id": "MU", "name": "Muse"},
                            {"id": "IN", "name": "Instinct"},
                            {"id": "TA", "name": "Tab"},
