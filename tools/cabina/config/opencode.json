@@ -1,0 +1,1 @@
+{"$schema":"https://opencode.ai/config.json","mcp":{"cabina":{"command":["python3","-m","cabina","stdio"],"enabled":true,"environment":{"CABINA_DB":"tools/cabina/cabina.db","CABINA_TOKEN":"{env:CABINA_TOKEN_OPENCODE}","PYTHONPATH":"tools/cabina"},"type":"local"}}}

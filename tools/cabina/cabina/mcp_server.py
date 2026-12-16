@@ -1,0 +1,196 @@
+"""Servidor MCP de la cabina: stdio (local, T3/OpenCode/Muse) y HTTP (remoto).
+
+MCP = Model Context Protocol: el enchufe estándar para que un agente use
+herramientas externas. Aquí las herramientas son las de la mesa común.
+Cada agente se identifica con su token: en stdio vía CABINA_TOKEN, en HTTP
+vía cabecera Authorization: Bearer <token>. Sin token no hay mesa.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from .core import Cabina, ErrorCabina
+
+HERRAMIENTAS = [
+    ("mesa_estado", "Tablero: tareas por estado, dueños y decisiones recientes.", {}),
+    ("mesa_publicar_tarea", "Publica una tarea para cualquier IA de la cabina.",
+     {"titulo": "string", "objetivo": "string", "criterio_hecho": "string",
+      "rol_sugerido": "string", "presupuesto_rondas": "integer"}),
+    ("mesa_reclamar", "Reclama una tarea abierta con bloqueo exclusivo (lock+lease).",
+     {"tarea_id": "string"}),
+    ("mesa_liberar", "Libera una tarea que tienes reclamada.", {"tarea_id": "string"}),
+    ("mesa_entregar", "Entrega tu tarea con evidencia obligatoria (enlaces/tests/cifras).",
+     {"tarea_id": "string", "resumen": "string", "evidencia": "array"}),
+    ("mesa_veredicto", "Revisa la entrega de OTRO agente: nota 0-10, hallazgos y bloqueantes.",
+     {"tarea_id": "string", "nota": "number", "hallazgos": "string", "bloqueantes": "array"}),
+    ("mesa_preguntar", "Pregunta a otro agente dentro de una tarea.",
+     {"tarea_id": "string", "a_quien": "string", "pregunta": "string"}),
+    ("mesa_responder", "Responde dentro de una tarea.",
+     {"tarea_id": "string", "respuesta": "string"}),
+    ("mesa_escalar", "Escala a Nicolás: único canal que le interrumpe.",
+     {"tarea_id": "string", "motivo": "string"}),
+    ("mesa_decision", "Registra una decisión (solo Nicolás la confirma; agentes proponen).",
+     {"texto": "string"}),
+    ("mesa_tarea", "Detalle completo de una tarea con su historial.", {"tarea_id": "string"}),
+]
+REQUERIDOS = {
+    "mesa_estado": [], "mesa_publicar_tarea": ["titulo", "objetivo", "criterio_hecho"],
+    "mesa_reclamar": ["tarea_id"], "mesa_liberar": ["tarea_id"],
+    "mesa_entregar": ["tarea_id", "resumen", "evidencia"],
+    "mesa_veredicto": ["tarea_id", "nota", "hallazgos"],
+    "mesa_preguntar": ["tarea_id", "a_quien", "pregunta"],
+    "mesa_responder": ["tarea_id", "respuesta"],
+    "mesa_escalar": ["tarea_id", "motivo"], "mesa_decision": ["texto"],
+    "mesa_tarea": ["tarea_id"],
+}
+
+
+def herramientas_mcp() -> list[dict]:
+    out = []
+    for nombre, desc, props in HERRAMIENTAS:
+        out.append({
+            "name": nombre, "description": desc,
+            "inputSchema": {
+                "type": "object",
+                "properties": {k: {"type": v} for k, v in props.items()},
+                "required": REQUERIDOS[nombre],
+            },
+        })
+    return out
+
+
+def ejecutar(cabina: Cabina, agente: str, nombre: str, args: dict):
+    a = args or {}
+    if nombre == "mesa_estado":
+        return cabina.estado()
+    if nombre == "mesa_tarea":
+        return cabina.tarea(a["tarea_id"])
+    if nombre == "mesa_publicar_tarea":
+        return cabina.publicar_tarea(agente, a["titulo"], a["objetivo"], a["criterio_hecho"],
+                                     a.get("rol_sugerido"), a.get("presupuesto_rondas", 3))
+    if nombre == "mesa_reclamar":
+        return cabina.reclamar(agente, a["tarea_id"])
+    if nombre == "mesa_liberar":
+        return cabina.liberar(agente, a["tarea_id"])
+    if nombre == "mesa_entregar":
+        return cabina.entregar(agente, a["tarea_id"], a["resumen"], a["evidencia"])
+    if nombre == "mesa_veredicto":
+        return cabina.veredicto(agente, a["tarea_id"], a["nota"], a["hallazgos"],
+                                a.get("bloqueantes"))
+    if nombre == "mesa_preguntar":
+        return cabina.preguntar(agente, a["tarea_id"], a["a_quien"], a["pregunta"])
+    if nombre == "mesa_responder":
+        return cabina.responder(agente, a["tarea_id"], a["respuesta"])
+    if nombre == "mesa_escalar":
+        return cabina.escalar(agente, a["tarea_id"], a["motivo"])
+    if nombre == "mesa_decision":
+        return cabina.decidir(agente, a["texto"])
+    raise ErrorCabina(f"herramienta desconocida: {nombre}")
+
+
+def manejar_rpc(cabina: Cabina, agente: str, msg: dict) -> dict | None:
+    metodo, mid = msg.get("method"), msg.get("id")
+    if metodo == "initialize":
+        return {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2025-03-26"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "cabina-cuatro-ias", "version": "1.0.0"}}}
+    if metodo in ("notifications/initialized", "notifications/cancelled"):
+        return None
+    if metodo == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if metodo == "tools/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": herramientas_mcp()}}
+    if metodo == "tools/call":
+        p = msg.get("params") or {}
+        try:
+            resultado = ejecutar(cabina, agente, p.get("name"), p.get("arguments") or {})
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": json.dumps(resultado, ensure_ascii=False)}],
+                "isError": False}}
+        except (ErrorCabina, KeyError) as e:
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": f"Error: {e}"}], "isError": True}}
+    return {"jsonrpc": "2.0", "id": mid,
+            "error": {"code": -32601, "message": f"método no soportado: {metodo}"}}
+
+
+def servir_stdio(ruta_db: str) -> None:
+    cabina = Cabina(ruta_db)
+    agente = cabina.autenticar(os.environ.get("CABINA_TOKEN"))
+    for linea in sys.stdin:
+        linea = linea.strip()
+        if not linea:
+            continue
+        respuesta = manejar_rpc(cabina, agente, json.loads(linea))
+        if respuesta is not None:
+            sys.stdout.write(json.dumps(respuesta, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+def servir_http(ruta_db: str, puerto: int = 8765) -> None:
+    cabina = Cabina(ruta_db)
+
+    class Manejador(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # silencio
+            pass
+
+        def _json(self, codigo: int, obj) -> None:
+            cuerpo = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(codigo)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(cuerpo)))
+            self.end_headers()
+            self.wfile.write(cuerpo)
+
+        def do_GET(self):
+            if self.path in ("/", "/salud"):
+                self._json(200, {"cabina": "cuatro-ias", "agentes": ["muse", "instinct", "dots", "opencode"],
+                                 "mcp": "POST /mcp con Authorization: Bearer <token>"})
+            elif self.path == "/tablero":
+                cuerpo = tablero_html(cabina.estado()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(cuerpo)))
+                self.end_headers()
+                self.wfile.write(cuerpo)
+            else:
+                self._json(404, {"error": "no existe"})
+
+        def do_POST(self):
+            if self.path != "/mcp":
+                return self._json(404, {"error": "usa POST /mcp"})
+            auth = self.headers.get("Authorization", "")
+            token = auth.removeprefix("Bearer ").strip() or None
+            try:
+                agente = cabina.autenticar(token)
+            except ErrorCabina as e:
+                return self._json(401, {"error": str(e)})
+            largo = int(self.headers.get("Content-Length") or 0)
+            msg = json.loads(self.rfile.read(largo) or b"{}")
+            respuesta = manejar_rpc(cabina, agente, msg)
+            self._json(200, respuesta or {})
+
+    print(f"Cabina en http://127.0.0.1:{puerto}  tablero: /tablero  MCP: POST /mcp")
+    ThreadingHTTPServer(("127.0.0.1", puerto), Manejador).serve_forever()
+
+
+def tablero_html(estado: dict) -> str:
+    filas = "".join(
+        f"<tr><td>{t['titulo']}</td><td>{t['estado']}</td><td>{t['dueno'] or '—'}</td>"
+        f"<td>{t['rol_sugerido'] or '—'}</td><td>{t['rondas']}/{t['presupuesto_rondas']}</td></tr>"
+        for t in estado["tareas"]) or "<tr><td colspan=5>Sin tareas todavía</td></tr>"
+    conteo = " · ".join(f"{k}: {v}" for k, v in estado["conteo"].items() if v)
+    return f"""<!doctype html><html lang=es><meta charset=utf-8>
+<title>Cabina Cuatro IAs</title>
+<style>body{{font-family:system-ui;margin:2rem;background:#0f1115;color:#e8eaf0}}
+table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #333;padding:.5rem;text-align:left}}
+h1{{font-size:1.4rem}}.agentes{{color:#8ab4ff}}</style>
+<h1>Cabina Cuatro IAs</h1>
+<p class=agentes>Muse · Instinct · Dots · OpenCode — Nicolás juez final</p>
+<p>{conteo or 'Mesa vacía'}</p>
+<table><tr><th>Tarea</th><th>Estado</th><th>Dueño</th><th>Rol sugerido</th><th>Rondas</th></tr>
+{filas}</table></html>"""
